@@ -48,6 +48,12 @@
             android:theme="@style/Theme.TinyhackSSH" />
 
         <activity
+            android:name=".ui.ShortcutSetsActivity"
+            android:exported="false"
+            android:label="Shortcut key sets"
+            android:theme="@style/Theme.TinyhackSSH" />
+
+        <activity
             android:name=".ui.AboutActivity"
             android:exported="false"
             android:label="About"

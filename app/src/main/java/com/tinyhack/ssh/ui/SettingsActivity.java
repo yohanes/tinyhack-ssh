@@ -19,6 +19,7 @@ import androidx.appcompat.widget.SwitchCompat;
 import androidx.appcompat.widget.Toolbar;
 
 import com.tinyhack.ssh.R;
+import com.tinyhack.ssh.VolumeKeyActions;
 import com.tinyhack.ssh.service.TerminalService;
 import com.tinyhack.ssh.view.TerminalView;
 
@@ -34,6 +35,7 @@ public class SettingsActivity extends AppCompatActivity {
     private SharedPreferences prefs;
     private TextView textFontSummary;
     private TextView textFontSize;
+    private TextView textVolumeKeys;
     private SwitchCompat switchStayConnected;
     private SwitchCompat switchConfirmUrl;
     private SwitchCompat switchStatusBarFullscreen;
@@ -106,6 +108,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         textFontSummary = findViewById(R.id.text_font_summary);
         textFontSize = findViewById(R.id.text_font_size);
+        textVolumeKeys = findViewById(R.id.row_volume_keys);
         switchStayConnected = findViewById(R.id.switch_stay_connected);
         switchConfirmUrl = findViewById(R.id.switch_confirm_url);
         switchStatusBarFullscreen = findViewById(R.id.switch_status_bar_fullscreen);
@@ -117,6 +120,10 @@ public class SettingsActivity extends AppCompatActivity {
         findViewById(R.id.row_font).setOnClickListener(v -> showFontSelectionDialog());
         findViewById(R.id.btn_font_down).setOnClickListener(v -> changeFontSize(-1));
         findViewById(R.id.btn_font_up).setOnClickListener(v -> changeFontSize(1));
+        findViewById(R.id.row_shortcut_sets).setOnClickListener(v ->
+                startActivity(new Intent(this, ShortcutSetsActivity.class)));
+        refreshVolumeKeysSummary();
+        textVolumeKeys.setOnClickListener(v -> showVolumeKeysDialog());
 
         // Stay connected (default on; asking for POST_NOTIFICATIONS when enabled)
         switchStayConnected.setChecked(prefs.getBoolean("stay_connected", true));
@@ -176,6 +183,22 @@ public class SettingsActivity extends AppCompatActivity {
         Intent intent = new Intent(this, TerminalService.class);
         startService(intent);
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
+    }
+
+    private void showVolumeKeysDialog() {
+        String current = prefs.getString(VolumeKeyActions.PREF_KEY, VolumeKeyActions.DEFAULT);
+        int selected = VolumeKeyActions.indexOf(current);
+        new AlertDialog.Builder(this).setTitle("Volume keys")
+                .setSingleChoiceItems(VolumeKeyActions.LABELS, selected, (dialog, which) -> {
+                    prefs.edit().putString(VolumeKeyActions.PREF_KEY, VolumeKeyActions.VALUES[which]).apply();
+                    refreshVolumeKeysSummary();
+                    dialog.dismiss();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void refreshVolumeKeysSummary() {
+        String current = prefs.getString(VolumeKeyActions.PREF_KEY, VolumeKeyActions.DEFAULT);
+        textVolumeKeys.setText("Volume keys\n" + VolumeKeyActions.LABELS[VolumeKeyActions.indexOf(current)]);
     }
 
     @Override

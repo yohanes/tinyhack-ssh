@@ -6,7 +6,7 @@
 #   app/src/main/jniLibs/arm64-v8a/libmosh.so         (native mosh.pl replacement)
 #
 # Dependency stack (all statically linked into the binaries):
-#   zlib 1.3.2, ncurses 6.6 (tinfo only), protobuf 36.2 + Abseil (host protoc + arm64 lib)
+#   zlib 1.4, ncurses 6.6 (tinfo only), protobuf 36.2 + Abseil (host protoc + arm64 lib)
 set -euo pipefail
 
 PROJECT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)
@@ -18,12 +18,12 @@ TGT_PREFIX="$BUILD/install-36.2-absl-20260817.0"
 MOSH_SRC="$PROJECT_DIR/mosh"
 JOBS=${JOBS:-$(nproc)}
 
-ZLIB_VERSION=1.3.2
+ZLIB_VERSION=1.4
 NCURSES_VERSION=6.6
 PROTOBUF_VERSION=36.2
 ABSEIL_VERSION=20260817.0
 
-ZLIB_SHA256=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 NCURSES_SHA256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
 PROTOBUF_SHA256=3d9642a662d10e68ebae5e53f14dcce5105684212d5078f8e0d47d1ab3ae6b64
 ABSEIL_SHA256=f7e05179df39c45434cad433f5783840bb3788ef322976f9138bc6b72b3a107d
@@ -46,7 +46,8 @@ fetch() { # fetch <name> <sha256> <url>
 }
 
 # ---------------------------------------------------------------- zlib (target)
-if [[ ! -f "$TGT_PREFIX/lib/libz.a" ]]; then
+if [[ ! -f "$TGT_PREFIX/lib/libz.a" ]] ||
+   ! grep -q "^#define ZLIB_VERSION \"$ZLIB_VERSION\"" "$TGT_PREFIX/include/zlib.h"; then
     fetch "zlib-$ZLIB_VERSION.tar.gz" "$ZLIB_SHA256" \
         "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz"
     rm -rf "$BUILD/zlib-$ZLIB_VERSION"

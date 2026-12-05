@@ -59,6 +59,8 @@ public class NativeBridge {
     public static native void nativeClearSelection(long sessionPtr);
     public static native boolean nativeHasSelection(long sessionPtr);
     public static native String nativeGetSelectionText(long sessionPtr);
+    public static native String nativeGetPaneSelectionText(long sessionPtr,
+            int startCol, int startRow, int endCol, int endRow, int paneLeft, int paneRight);
     /** Select the word under a viewport cell; returns {sc, sr, ec, er} viewport coords or null. */
     public static native int[] nativeSelectWord(long sessionPtr, int col, int row);
     /** Ordered selection endpoints in viewport coords {sc, sr, ec, er, visFlags}, or null. */

@@ -249,6 +249,13 @@ public class TerminalSession implements SessionCallback {
         return NativeBridge.nativeGetSelectionText(sessionPtr);
     }
 
+    public synchronized String getPaneSelectionText(int startCol, int startRow, int endCol,
+                                                     int endRow, int paneLeft, int paneRight) {
+        if (isClosed.get() || sessionPtr == 0) return "";
+        return NativeBridge.nativeGetPaneSelectionText(sessionPtr, startCol, startRow,
+                endCol, endRow, paneLeft, paneRight);
+    }
+
     /**
      * Select the word under the given viewport cell and install it as the
      * terminal's active (text-anchored) selection. Returns the ordered bounds

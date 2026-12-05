@@ -20,11 +20,11 @@ Tinyhack SSH is an independent, unofficial Android port. It uses the open-source
 - **Optional Kitty Graphics Protocol**: Per-profile opt-in for image placements composited onto bounded cached bitmaps by z-layer. It is disabled by default to limit memory and untrusted remote-output capabilities.
 - **Embedded GNU Bash Shell (5.3.20)**: Full interactive shell with GNU Readline, history management, persistent `~/.bashrc`, aliases, auto-wrap multi-line prompts, and programmable tab-completion.
 - **Embedded BusyBox Suite (1.38.0)**: Over 270 user-space POSIX command-line utilities (`grep`, `sed`, `awk`, `find`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `vi`, `less`, `tree`, `cal`, `bc`, `kill`, `pgrep`, `pkill`, `top`, `ps`, `nc`, `wget`, etc.) enabled for non-root execution.
-- **Embedded curl (8.23.0 + OpenSSL 3.5.9 LTS)**: Full standalone `curl` with HTTPS, Android's system CA trust store, redirects, compression, uploads, and common transfer protocols; no root or separate installation required.
-- **Embedded OpenSSH Suite (10.6p1 + OpenSSL 3.5.9 LTS)**: Built-in `ssh`, `ssh-keygen`, `ssh-keyscan`, `ssh-agent`, `ssh-add`, `scp`, and `sftp` binaries tailored for Android Bionic. OpenSSL is statically linked — ECDSA and security-key support without a runtime `libcrypto.so` dependency.
-- **Embedded rsync (3.5.1)**: Full `rsync` binary for local copies and over-SSH transfers; with All files access it can sync phone storage files.
+- **Embedded curl (8.23.0 + OpenSSL 3.5.10 LTS)**: Full standalone `curl` with HTTPS, Android's system CA trust store, redirects, compression, uploads, and common transfer protocols; no root or separate installation required.
+- **Embedded OpenSSH Suite (10.6p2 + OpenSSL 3.5.10 LTS)**: Built-in `ssh`, `ssh-keygen`, `ssh-keyscan`, `ssh-agent`, `ssh-add`, `scp`, and `sftp` binaries tailored for Android Bionic. OpenSSL is statically linked — ECDSA and security-key support without a runtime `libcrypto.so` dependency.
+- **Embedded rsync (3.5.2)**: Full `rsync` binary for local copies and over-SSH transfers; with All files access it can sync phone storage files.
 - **Embedded Mosh (1.4.0)**: Roaming/low-latency remote terminal with local echo prediction (`mosh [user@]host`; UDP survives Wi-Fi changes and sleep). Ships with a native launcher replacing mosh.pl.
-- **Embedded cloudflared (2026.10.7)**: Cloudflare Tunnel client (`cloudflared access ssh --hostname`) for Zero Trust Access SSH. Works as `ProxyCommand` in `~/.ssh/config` (`Host x; ProxyCommand cloudflared access ssh --hostname %h`) and via connection-profile toggle "Use Cloudflare Access". Supports browser `cloudflared access login` and Service Token (`--id`/`--secret`) auth; CGO-enabled build fixes Android DNS.
+- **Embedded cloudflared (2026.12.0)**: Cloudflare Tunnel client (`cloudflared access ssh --hostname`) for Zero Trust Access SSH. Works as `ProxyCommand` in `~/.ssh/config` (`Host x; ProxyCommand cloudflared access ssh --hostname %h`) and via connection-profile toggle "Use Cloudflare Access". Supports browser `cloudflared access login` and Service Token (`--id`/`--secret`) auth; CGO-enabled build fixes Android DNS.
 - **SSH Key Management UI**:
   - Generate Ed25519, RSA (4096-bit), and ECDSA security keys (`id_ecdsa_sk`, backed by the Android Keystore with StrongBox/TEE and biometric authorization).
   - Import existing private/public keys.
@@ -81,13 +81,14 @@ Tinyhack SSH is an independent, unofficial Android port. It uses the open-source
   - Pick via the **Settings** page (reachable from the toolbar overflow menu or the three-finger menu); family and size persist across restarts.
   - Monospace grid-anchored run scaling keeps box-drawing borders and cursors pixel-aligned.
 - **Accessory Keyboard & Function Keys**:
-  - Sticky modifier buttons: `ESC`, `TAB`, `CTRL`, `ALT`, `FN`.
-  - Dedicated `FN` row exposing `F1`–`F12`, `HOME`, `END`, `PGUP`, `PGDN`, `INS`, `DEL`.
-  - **Adaptive layout**: when the soft keyboard is hidden the bar switches to a compact row — *keyboard icon* (reopens the IME) | `ESC` | `ENTER` | `SPACE` | arrows; the full layout returns when the keyboard is shown.
+  - Shortcut sets above the keyboard include `MOD`, `SYM`, `FN`, `NAV`, `VIM`, `EMACS`, `TMUX`, and `OSC133` by default. Settings → Shortcut key sets shows visual key previews and lets you add, reorder, edit, or remove any set and its individual keys, including the defaults. The same screen edits the compact row shown in fullscreen or when the keyboard is hidden.
+  - `NAV` has sticky `SHIFT`, `CTRL`, and `ALT` buttons followed by arrows, `PGUP`, `PGDN`, `HOME`, and `END`. Tap a modifier before a navigation key or soft-keyboard key.
+  - `FN` exposes `F1`–`F12`. Settings → Volume keys controls the hardware volume buttons. The default Termux Compatible mode holds Ctrl with Volume Down; Volume Up combines with touch-keyboard keys for Esc, Tab, function keys, arrows, Page Up/Down, Alt shortcuts, symbols, volume controls, and the extra-keys view. Other volume-button actions remain available.
+  - **Adaptive layout**: when the soft keyboard is hidden the bar switches to a compact row — `ESC` | `ENTER` | `SPACE` | *keyboard icon* (reopens the IME) | arrows; the full layout returns when the keyboard is shown.
   - Desktop-like `ESC` sequencing (350 ms timeout; `ESC` + `0` sends instant `F10` for Midnight Commander).
   - Proper Backspace standard (`0x7F` DEL) handling for local shells and remote Linux SSH sessions.
 - **Settings Page**:
-  - Dedicated screen with Font (family + size) and Confirm URL click. Debug builds additionally expose the HTTP Debug Server; F-Droid/direct-download builds expose Storage Access.
+  - Dedicated screen with Font (family + size), keyboard shortcut sets, volume-key actions, and Confirm URL click. Debug builds additionally expose the HTTP Debug Server; F-Droid/direct-download builds expose Storage Access.
   - Opened from the toolbar overflow menu or the three-finger tap menu; all options persisted.
 - **Debug & Automation HTTP Server (opt-in)**:
   - Port 8080 HTTP server for screen inspection and automated input.
@@ -204,11 +205,11 @@ Then `ssh ssh-cf` from any local shell works. For Service Tokens, export
 starting SSH; do not put credentials in `~/.ssh/config` or process arguments.
 
 **Building `cloudflared`:**
-Requires Go 1.27.3 or newer. The build pins cloudflared 2026.10.7 and refreshes
-its Android patches and vendored security dependencies.
+Requires Go 1.27.4 or newer. The build pins cloudflared 2026.12.0 and applies
+its Android patch.
 
 ```bash
-GOTOOLCHAIN=go1.27.3 ./scripts/build-cloudflared-android.sh   # GOOS=android CGO_ENABLED=1, patches applied, outputs libcloudflared.so
+GOTOOLCHAIN=go1.27.4 ./scripts/build-cloudflared-android.sh   # GOOS=android CGO_ENABLED=1, patches applied, outputs libcloudflared.so
 ./gradlew assembleFdroidDebug
 ```
 
@@ -219,10 +220,10 @@ TINYHACK_SSH_NDK_DIR="$ANDROID_HOME/ndk/26.1.10909125" ./scripts/build-openssl-a
 TINYHACK_SSH_NDK_DIR="$ANDROID_HOME/ndk/26.1.10909125" ./scripts/build-curl-android.sh
 ```
 
-Native userland can be rebuilt with `GOTOOLCHAIN=go1.27.3 JOBS="$(nproc)" scripts/rebuild-userland-16kb.sh`.
+Native userland can be rebuilt with `GOTOOLCHAIN=go1.27.4 JOBS="$(nproc)" scripts/rebuild-userland-16kb.sh`.
 Bash uses the GNU 5.3 release plus official patches 001–020; its Android
 Readline fallback and rsync’s existing data-directory compatibility behavior
-are retained in `patches/`. curl 8.23.0 and Mosh 1.4.0 link OpenSSL 3.5.9 LTS; Mosh also links zlib 1.3.2,
+are retained in `patches/`. curl 8.23.0 and Mosh 1.4.0 link OpenSSL 3.5.10 LTS; Mosh also links zlib 1.4,
 ncurses 6.6, and protobuf 36.2 with Abseil 20260817.0.
 
 To send an OSC 99 notification from an enabled profile:

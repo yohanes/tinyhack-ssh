@@ -138,6 +138,37 @@
                 android:letterSpacing="0.05"
                 android:paddingBottom="4dp" />
 
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="KEYBOARD"
+                android:textColor="#AAAAAA"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:paddingTop="12dp" />
+
+            <TextView
+                android:id="@+id/row_shortcut_sets"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="16dp"
+                android:paddingBottom="16dp"
+                android:text="Shortcut key sets\nEdit sets and fullscreen keys"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp"
+                android:background="?attr/selectableItemBackground" />
+
+            <TextView
+                android:id="@+id/row_volume_keys"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="16dp"
+                android:paddingBottom="16dp"
+                android:text="Volume keys\nTermux Compatible"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp"
+                android:background="?attr/selectableItemBackground" />
+
             <!-- Stay connected -->
             <LinearLayout
                 android:id="@+id/row_stay_connected"

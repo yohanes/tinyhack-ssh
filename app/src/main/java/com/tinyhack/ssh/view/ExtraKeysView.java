@@ -18,7 +18,7 @@ import com.tinyhack.ssh.terminal.KeyCodes;
 /**
  * Key bar above the soft keyboard.
  *
- * Keyboard hidden: one compact row [show-keyboard] ESC ENTER SPACE ↑ ↓ ← →
+ * Keyboard hidden or fullscreen: one user-configurable compact row.
  * Keyboard shown: two rows, Termux-style:
  *   top:    MENU | MOD | SYM | FN | NAV | VIM | EMACS | TMUX | OSC133
  *           (MENU is an action button that opens the quick menu, not a mode;
@@ -27,16 +27,13 @@ import com.tinyhack.ssh.terminal.KeyCodes;
  *     MOD    ESC TAB CTRL ALT INS DEL CTRL-C CTRL-D CTRL-\ CTRL-Z
  *     SYM    - _ / ' " ; \ | ~ ( ) * > < #
  *     FN     F1..F12
- *     NAV    ↑ ↓ ← → HOME END PGUP PGDN
+ *     NAV    SHIFT CTRL ALT ↑ ↓ ← → PGUP PGDN HOME END
  *     VIM    ESC : / $ ^ % :q :w :wq :q!  (":"-commands send ESC first)
  *     EMACS  CTRL ALT C-x C-g Alt-X C-c C-u
  *     TMUX   CTRL-B Index ↑ ↓ ← → NextWin PrevWin Tree Detach
  *     OSC133 PrevPrompt NextPrompt Copy Output
  */
 public class ExtraKeysView extends LinearLayout implements TerminalView.ModifierStateListener {
-    /** Selected bottom-row layout while the keyboard is visible. */
-    private enum KeyMode { MOD, SYM, FN, NAV, VIM, EMACS, TMUX, OSC133 }
-
     /**
      * Gap between ESC and the ":"-command text. busybox vi's read_key waits
      * 50 ms for escape-sequence continuation bytes and discards the whole
@@ -53,11 +50,13 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
     private Button escButton;
     private Button ctrlButton;
     private Button altButton;
+    private Button shiftButton;
     private boolean isCtrlActive = false;
     private boolean isAltActive = false;
+    private boolean isShiftActive = false;
     private boolean isEscActive = false;
 
-    private KeyMode currentMode = KeyMode.MOD;
+    private String currentMode = "";
 
     /** Soft keyboard visibility; hidden → compact single-row layout. */
     private boolean imeVisible = false;
@@ -108,31 +107,9 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
         modeScroll.setVisibility(imeVisible ? VISIBLE : GONE);
 
         if (!imeVisible) {
-            // Compact layout for when the soft keyboard is hidden:
-            // ESC | ENTER | SPACE | [show-keyboard icon] | ↑ ↓ ← →
-            // The keyboard button sits after SPACE so the primary keys stay
-            // visible even when narrow screens scroll the arrow keys off.
-            escButton = addKeyButton(keysRow, "ESC", v -> {
-                if (terminalView != null) {
-                    terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ESCAPE, 0, "\u001b");
-                }
-            });
-            updateButtonVisual(escButton, isEscActive);
-
-            addKeyButton(keysRow, "ENTER", v -> {
-                if (terminalView != null) {
-                    terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ENTER, 0, "\r");
-                }
-            });
-
-            Button spaceButton = addKeyButton(keysRow, "SPACE", v -> {
-                if (terminalView != null) terminalView.sendText(" ");
-            });
-            spaceButton.setMinWidth(dpToPx(64));
-            spaceButton.setMinimumWidth(dpToPx(64));
-
-            addKeyboardShowButton(keysRow);
-            addArrowButtons(keysRow);
+            for (String token : ShortcutSets.keys(ShortcutSets.loadCompact(getContext()))) {
+                addConfiguredKey(token);
+            }
             return;
         }
 
@@ -143,53 +120,74 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
         menuBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         menuBtn.setTextColor(Color.parseColor("#FFB74D"));
 
-        addModeButton("MOD", KeyMode.MOD);
-        addModeButton("SYM", KeyMode.SYM);
-        addModeButton("FN", KeyMode.FN);
-        addModeButton("NAV", KeyMode.NAV);
-        addModeButton("VIM", KeyMode.VIM);
-        addModeButton("EMACS", KeyMode.EMACS);
-        addModeButton("TMUX", KeyMode.TMUX);
-        addModeButton("OSC133", KeyMode.OSC133);
+        java.util.List<ShortcutSets.Set> sets = ShortcutSets.load(getContext());
+        boolean selectedPresent = false;
+        for (ShortcutSets.Set set : sets) {
+            if (set.name.equals(currentMode)) selectedPresent = true;
+        }
+        if (!selectedPresent) currentMode = sets.isEmpty() ? "" : sets.get(0).name;
+        for (ShortcutSets.Set set : sets) addModeButton(set.name);
 
+        ShortcutSets.Set selectedSet = null;
+        for (ShortcutSets.Set set : sets) {
+            if (set.name.equals(currentMode)) {
+                selectedSet = set;
+                break;
+            }
+        }
+        if (selectedSet == null) return;
+        // The original built-in actions retain their specialized behavior.
+        // Edited sets use the same token dispatcher as custom sets.
+        if (!selectedSet.keys.equals(ShortcutSets.defaultKeys(currentMode))) {
+            buildCustomRow(selectedSet.keys);
+            return;
+        }
         // --- Bottom row follows the selected mode ---
         switch (currentMode) {
-            case SYM:
+            case "SYM":
                 buildSymRow();
                 break;
-            case FN:
+            case "FN":
                 buildFnRow();
                 break;
-            case NAV:
+            case "NAV":
                 buildNavRow();
                 break;
-            case VIM:
+            case "VIM":
                 buildVimRow();
                 break;
-            case EMACS:
+            case "EMACS":
                 buildEmacsRow();
                 break;
-            case TMUX:
+            case "TMUX":
                 buildTmuxRow();
                 break;
-            case OSC133:
+            case "OSC133":
                 buildOscRow();
                 break;
-            case MOD:
-            default:
+            case "MOD":
                 buildModRow();
+                break;
+            default:
+                buildCustomRow(selectedSet.keys);
                 break;
         }
     }
 
-    private void addModeButton(String label, KeyMode mode) {
+    private void addModeButton(String label) {
         Button btn = addKeyButton(modeRow, label, v -> {
-            if (currentMode != mode) {
-                currentMode = mode;
+            if (!currentMode.equals(label)) {
+                currentMode = label;
                 rebuildButtons();
             }
         });
-        updateButtonVisual(btn, currentMode == mode);
+        updateButtonVisual(btn, currentMode.equals(label));
+    }
+
+    public void reloadConfiguration() {
+        java.util.List<ShortcutSets.Set> sets = ShortcutSets.load(getContext());
+        currentMode = sets.isEmpty() ? "" : sets.get(0).name;
+        rebuildButtons();
     }
 
     /** ESC TAB CTRL ALT INS DEL CTRL-C CTRL-D CTRL-\ CTRL-Z */
@@ -252,21 +250,121 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
         }
     }
 
-    /** ↑ ↓ ← → HOME END PGUP PGDN */
+    /** Sticky modifiers and ↑ ↓ ← → PGUP PGDN HOME END. */
     private void buildNavRow() {
+        shiftButton = addKeyButton(keysRow, "SHIFT", v -> {
+            isShiftActive = !isShiftActive;
+            if (terminalView != null) terminalView.setShiftActive(isShiftActive);
+            updateButtonVisual(shiftButton, isShiftActive);
+        });
+        updateButtonVisual(shiftButton, isShiftActive);
+        ctrlButton = addKeyButton(keysRow, "CTRL", v -> {
+            isCtrlActive = !isCtrlActive;
+            if (terminalView != null) terminalView.setCtrlActive(isCtrlActive);
+            updateButtonVisual(ctrlButton, isCtrlActive);
+        });
+        updateButtonVisual(ctrlButton, isCtrlActive);
+        altButton = addKeyButton(keysRow, "ALT", v -> {
+            isAltActive = !isAltActive;
+            if (terminalView != null) terminalView.setAltActive(isAltActive);
+            updateButtonVisual(altButton, isAltActive);
+        });
+        updateButtonVisual(altButton, isAltActive);
         addArrowButtons(keysRow);
-        addKeyButton(keysRow, "HOME", v -> {
-            if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_HOME, 0, null);
-        });
-        addKeyButton(keysRow, "END", v -> {
-            if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_END, 0, null);
-        });
         addKeyButton(keysRow, "PGUP", v -> {
             if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_UP, 0, null);
         });
         addKeyButton(keysRow, "PGDN", v -> {
             if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_DOWN, 0, null);
         });
+        addKeyButton(keysRow, "HOME", v -> {
+            if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_HOME, 0, null);
+        });
+        addKeyButton(keysRow, "END", v -> {
+            if (terminalView != null) terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_END, 0, null);
+        });
+    }
+
+    private void buildCustomRow(String keys) {
+        for (String token : ShortcutSets.keys(keys)) {
+            addConfiguredKey(token);
+        }
+    }
+
+    private void addConfiguredKey(String token) {
+        if (token.equalsIgnoreCase("KEYBOARD")) {
+            addKeyboardShowButton(keysRow);
+            return;
+        }
+        String label = token;
+        if (token.equals("PREV_PROMPT")) label = "Prev Prompt";
+        else if (token.equals("NEXT_PROMPT")) label = "Next Prompt";
+        else if (token.equals("COPY_OUTPUT")) label = "Copy Output";
+        Button button = addKeyButton(keysRow, label, v -> sendCustomKey(token));
+        switch (token.toUpperCase(java.util.Locale.ROOT)) {
+            case "SHIFT": shiftButton = button; updateButtonVisual(button, isShiftActive); break;
+            case "CTRL": ctrlButton = button; updateButtonVisual(button, isCtrlActive); break;
+            case "ALT": altButton = button; updateButtonVisual(button, isAltActive); break;
+            case "ESC": escButton = button; updateButtonVisual(button, isEscActive); break;
+        }
+        if (token.equalsIgnoreCase("SPACE")) button.setMinWidth(dpToPx(64));
+    }
+
+    private void sendCustomKey(String token) {
+        if (terminalView == null) return;
+        switch (token.toUpperCase(java.util.Locale.ROOT)) {
+            case "SHIFT": terminalView.setShiftActive(!isShiftActive); return;
+            case "CTRL": terminalView.setCtrlActive(!isCtrlActive); return;
+            case "ALT": terminalView.setAltActive(!isAltActive); return;
+            case "ESC": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ESCAPE, 0, "\u001b"); return;
+            case "TAB": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_TAB, 0, "\t"); return;
+            case "ENTER": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ENTER, 0, "\r"); return;
+            case "SPACE": terminalView.sendText(" "); return;
+            case "KEYBOARD": terminalView.showIme(); return;
+            case "UP": case "↑": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_UP, 0, null); return;
+            case "DOWN": case "↓": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_DOWN, 0, null); return;
+            case "LEFT": case "←": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_LEFT, 0, null); return;
+            case "RIGHT": case "→": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_RIGHT, 0, null); return;
+            case "PGUP": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_UP, 0, null); return;
+            case "PGDN": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_DOWN, 0, null); return;
+            case "HOME": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_HOME, 0, null); return;
+            case "END": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_END, 0, null); return;
+            case "DEL": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_DELETE, 0, null); return;
+            case "INS": terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_INSERT, 0, null); return;
+            case "CTRL-\\": sendBytes(0x1c); return;
+            case "INDEX": sendBytes(0x11); return;
+            case "NEXTWIN": sendBytes(0x02, 'n'); return;
+            case "PREVWIN": sendBytes(0x02, 'p'); return;
+            case "TREE": sendBytes(0x02, 'w'); return;
+            case "DETACH": sendBytes(0x02, 'd'); return;
+            case "PREV_PROMPT": jumpPrompt(false); return;
+            case "NEXT_PROMPT": jumpPrompt(true); return;
+            case "COPY_OUTPUT":
+                if (!terminalView.copyLastCommandOutput()) toast("No output to copy");
+                return;
+        }
+        if (currentMode.equals("VIM") && token.startsWith(":")) {
+            sendVimCommand(token);
+            return;
+        }
+        if (token.matches("(?i)F([1-9]|1[0-2])")) {
+            terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_F1 + Integer.parseInt(token.substring(1)) - 1, 0, null);
+        } else if (token.matches("(?i)CTRL-[A-Z]")) {
+            sendBytes(Character.toUpperCase(token.charAt(5)) - 'A' + 1);
+        } else if (token.matches("C-[A-Za-z]")) {
+            sendBytes(Character.toUpperCase(token.charAt(2)) - 'A' + 1);
+        } else if (token.matches("(?i)ALT-[A-Z]")) {
+            sendBytes(0x1b, Character.toLowerCase(token.charAt(4)));
+        } else {
+            terminalView.sendText(token);
+        }
+    }
+
+    private void sendVimCommand(String text) {
+        terminalView.sendRawBytes(new byte[]{0x1b});
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() ->
+                terminalView.sendRawBytes(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                ESC_FOLLOWUP_DELAY_MS);
     }
 
     /**
@@ -435,13 +533,15 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
     }
 
     @Override
-    public void onModifierStateChanged(boolean ctrlActive, boolean altActive, boolean escActive) {
+    public void onModifierStateChanged(boolean ctrlActive, boolean altActive, boolean shiftActive, boolean escActive) {
         post(() -> {
             this.isCtrlActive = ctrlActive;
             this.isAltActive = altActive;
+            this.isShiftActive = shiftActive;
             this.isEscActive = escActive;
             updateButtonVisual(ctrlButton, isCtrlActive);
             updateButtonVisual(altButton, isAltActive);
+            updateButtonVisual(shiftButton, isShiftActive);
             updateButtonVisual(escButton, isEscActive);
         });
     }

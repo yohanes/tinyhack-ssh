@@ -19,17 +19,17 @@ requirements; this notice does not attempt to reclassify linked components as
 | GNU Bash | 5.3.20 | GPLv3 | `licenses/bash-5.3.20.COPYING.GPLv3` | upstream tarball + `build-bash/` |
 | BusyBox | 1.38.0 | GPLv2 **only** | `licenses/busybox-1.38.0.LICENSE.GPLv2` | upstream tarball + `build-busybox/` |
 | curl | 8.23.0 | curl license (permissive) | `licenses/curl-8.23.0.LICENSE.curl` | upstream tarball + `build-curl/`, `scripts/build-curl-android.sh` |
-| rsync | 3.5.1 | GPLv3 | `licenses/rsync-3.5.1.COPYING.GPLv3` | upstream tarball + `build-rsync/` |
-| cloudflared (Cloudflare Access tunnel client) | 2026.10.7 | Apache-2.0 plus vendored dependency licenses | `licenses/cloudflared-2026.10.7.LICENSE.Apache-2.0`, `licenses/cloudflared-2026.10.7-THIRD-PARTY-NOTICES.txt` | exact vendored source + `scripts/build-cloudflared-android.sh`, `patches/cloudflared-android.patch` |
-| Go runtime (linked into cloudflared) | 1.27.3 | BSD-3-Clause | `licenses/go-1.27.3.LICENSE.BSD-3` | https://go.dev/dl/ |
-| OpenSSH (ssh, scp, sftp, ssh-add, ssh-agent, ssh-keygen, ssh-keyscan) | 10.6p1 | BSD-style (permissive) | `licenses/openssh-10.6p1.LICENCE` | upstream tarball + `build-openssh/`, `scripts/build-openssh-android.sh`, `patches/` |
-| OpenSSL (statically linked into curl, OpenSSH, and mosh binaries) | 3.5.9 LTS | Apache-2.0 | `licenses/openssl-3.5.9.LICENSE.Apache-2.0` | upstream tarball + `build-openssl/`, `scripts/build-openssl-android.sh` |
+| rsync | 3.5.2 | GPLv3 | `licenses/rsync-3.5.2.COPYING.GPLv3` | upstream tarball + `build-rsync/` |
+| cloudflared (Cloudflare Access tunnel client) | 2026.12.0 | Apache-2.0 plus vendored dependency licenses | `licenses/cloudflared-2026.12.0.LICENSE.Apache-2.0`, `licenses/cloudflared-2026.12.0-THIRD-PARTY-NOTICES.txt` | exact vendored source + `scripts/build-cloudflared-android.sh`, `patches/cloudflared-android.patch` |
+| Go runtime (linked into cloudflared) | 1.27.4 | BSD-3-Clause | `licenses/go-1.27.4.LICENSE.BSD-3` | https://go.dev/dl/ |
+| OpenSSH (ssh, scp, sftp, ssh-add, ssh-agent, ssh-keygen, ssh-keyscan) | 10.6p2 | BSD-style (permissive) | `licenses/openssh-10.6p2.LICENCE` | upstream tarball + `build-openssh/`, `scripts/build-openssh-android.sh`, `patches/` |
+| OpenSSL (statically linked into curl, OpenSSH, and mosh binaries) | 3.5.10 LTS | Apache-2.0 | `licenses/openssl-3.5.10.LICENSE.Apache-2.0` | upstream tarball + `build-openssl/`, `scripts/build-openssl-android.sh` |
 | Mosh (mosh-client + native `mosh` launcher) | 1.4.0 | GPLv3 | `licenses/mosh-1.4.0.COPYING.GPLv3` | `mosh/` (vendored) + `scripts/build-mosh-android.sh`, `scripts/mosh-launcher.cc` |
 | protobuf (statically linked into mosh-client) | 36.2 | BSD-3-Clause | `licenses/protobuf-36.2.LICENSE.BSD-3` | upstream tarball + `build-mosh/` |
 | Abseil (statically linked into mosh-client via protobuf) | 20260817.0 | Apache-2.0 | `licenses/abseil-cpp-20260817.0.LICENSE.Apache-2.0` | upstream tarball + `build-mosh/` |
 | utf8_range (statically linked into mosh-client via protobuf) | bundled with protobuf 36.2 | MIT | `licenses/utf8-range.LICENSE.MIT` | protobuf source tree, `third_party/utf8_range/` |
 | ncurses / tinfo (statically linked into mosh-client) | 6.6 | X11-style (permissive) | `licenses/ncurses-6.6.COPYING` | upstream tarball + `build-mosh/` |
-| zlib (statically linked into mosh-client) | 1.3.2 | zlib license | `licenses/zlib-1.3.2.LICENSE` | upstream tarball + `build-mosh/` |
+| zlib (statically linked into mosh-client) | 1.4 | zlib license | `licenses/zlib-1.4.LICENSE` | upstream tarball + `build-mosh/` |
 | Ghostty terminal core (`libghostty-vt.a`, linked into `libghostty-android.so`) | libghostty-vt 1.0.0 (`0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec`) | MIT | `licenses/ghostty-MIT.LICENSE` | `ghostty/` + `patches/ghostty-osc99.patch`, `scripts/build-ghostty-android.sh` + generated `native/ghostty/` archive |
 | Google Highway (SIMD; linked into libghostty-vt) | 1.2.0 (`66486a10623fa0d72fe91260f96c892e41aceb06`) | Apache-2.0 OR BSD-3-Clause | `licenses/libghostty-highway-1.2.0.LICENSE` | Ghostty dependency package (`ghostty/deps/`), https://github.com/google/highway |
 | simdutf (UTF-8/UTF-16 SIMD; linked into libghostty-vt) | 9.0.0 (vendored in Ghostty) | Apache-2.0 OR MIT | `licenses/libghostty-simdutf-9.0.0.LICENSE` | `ghostty/pkg/simdutf/vendor/`, https://github.com/simdutf/simdutf |

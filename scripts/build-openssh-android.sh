@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)
 NDK_DIR=${ANDROID_NDK_HOME:-/home/yohanes/Android/Sdk/ndk/26.1.10909125}
-OPENSSH_DIR=${OPENSSH_DIR:-"$PROJECT_DIR/build-openssh/openssh-10.6p1"}
+OPENSSH_DIR=${OPENSSH_DIR:-"$PROJECT_DIR/build-openssh/openssh-10.6p2"}
 OPENSSL_PREFIX="$PROJECT_DIR/build-openssl/install"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
 JOBS=${JOBS:-$(nproc)}
@@ -31,13 +31,13 @@ TINYHACK_SSH_NDK_DIR="$NDK_DIR" "$PROJECT_DIR/scripts/build-openssl-android.sh"
 export PATH="$TOOLCHAIN:$PATH"
 export ANDROID_NDK_ROOT="$NDK_DIR"
 
-if [[ "$OPENSSH_DIR" == "$PROJECT_DIR/build-openssh/openssh-10.6p1" ]]; then
+if [[ "$OPENSSH_DIR" == "$PROJECT_DIR/build-openssh/openssh-10.6p2" ]]; then
     mkdir -p "$PROJECT_DIR/build-openssh"
-    archive="$PROJECT_DIR/build-openssh/openssh-10.6p1.tar.gz"
+    archive="$PROJECT_DIR/build-openssh/openssh-10.6p2.tar.gz"
     if [[ ! -f "$archive" ]]; then
-        curl -fL https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p1.tar.gz -o "$archive"
+        curl -fL https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz -o "$archive"
     fi
-    printf '%s  %s\n' a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39 "$archive" | sha256sum -c -
+    printf '%s  %s\n' 9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b "$archive" | sha256sum -c -
     [[ -d "$OPENSSH_DIR" ]] || tar -xzf "$archive" -C "$PROJECT_DIR/build-openssh"
 fi
 [[ -d "$OPENSSH_DIR" ]] || { echo "Missing OpenSSH source: $OPENSSH_DIR" >&2; exit 1; }

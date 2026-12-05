@@ -1,10 +1,13 @@
 package com.tinyhack.ssh;
 
+import com.tinyhack.ssh.terminal.KeyCodes;
+
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -14,6 +17,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import androidx.core.view.GravityCompat;
 import android.view.View;
+import android.view.KeyEvent;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -54,6 +58,9 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
 
     private TerminalView terminalView;
     private ExtraKeysView extraKeysView;
+    private boolean volumeUpHeld;
+    private boolean volumeDownHeld;
+    private boolean extraKeysVisible = true;
     private Toolbar toolbar;
     private LinearLayout selectionBar;
     private android.widget.Button btnCopy;
@@ -184,6 +191,24 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
 
         if (extraKeysView != null && terminalView != null) {
             extraKeysView.setTerminalView(terminalView);
+            terminalView.setVolumeShortcutListener(new TerminalView.VolumeShortcutListener() {
+                @Override public boolean onText(String text) {
+                    return volumeUpHeld && text.length() == 1 && handleTermuxShortcut(text.charAt(0));
+                }
+
+                @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+                    if (volumeUpHeld) {
+                        int unicode = event.getUnicodeChar();
+                        if (unicode > 0 && handleTermuxShortcut((char) unicode)) return true;
+                    }
+                    if (isTermuxVolumeMode() && keyCode == KeyEvent.KEYCODE_C
+                            && event.isCtrlPressed() && event.isAltPressed()) {
+                        createNewLocalSession();
+                        return true;
+                    }
+                    return false;
+                }
+            });
         }
         com.tinyhack.ssh.debug.DebugHttpServer.debugTerminalView = terminalView;
         com.tinyhack.ssh.debug.DebugHttpServer.fullscreenToggle =
@@ -501,7 +526,10 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
         // Hide the extra-keys rows while selecting so the selection bar is the
         // only overlay at the bottom (restored when the selection ends).
         if (extraKeysView != null) {
-            extraKeysView.setVisibility(selectionActive ? View.GONE : View.VISIBLE);
+            // Keep the terminal's measured height stable while selecting. GONE
+            // resized/reflowed a full scrollback viewport under the handles.
+            extraKeysView.setVisibility(!extraKeysVisible ? View.GONE
+                    : selectionActive ? View.INVISIBLE : View.VISIBLE);
         }
     }
 
@@ -655,11 +683,109 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
             terminalView.reloadPersistedFont();
             terminalView.requestFocus();
         }
+        if (extraKeysView != null) extraKeysView.reloadConfiguration();
         updateSessionClosedUi();
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_VOLUME_UP
+                || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            String pref = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString(VolumeKeyActions.PREF_KEY, VolumeKeyActions.DEFAULT);
+            if (!"SYSTEM".equals(pref) && terminalView != null
+                    && terminalView.getSession() != null) {
+                if ("TERMUX".equals(pref)) {
+                    if (code == KeyEvent.KEYCODE_VOLUME_UP) {
+                        volumeUpHeld = event.getAction() == KeyEvent.ACTION_DOWN;
+                    } else {
+                        volumeDownHeld = event.getAction() == KeyEvent.ACTION_DOWN;
+                        terminalView.setExternalCtrlHeld(volumeDownHeld);
+                    }
+                    return true;
+                }
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    int key;
+                    int mods = 0;
+                    switch (pref) {
+                        case "PAGE":
+                            key = code == KeyEvent.KEYCODE_VOLUME_UP
+                                    ? KeyCodes.GHOSTTY_KEY_PAGE_UP : KeyCodes.GHOSTTY_KEY_PAGE_DOWN;
+                            break;
+                        case "CTRL_PAGE":
+                            key = code == KeyEvent.KEYCODE_VOLUME_UP
+                                    ? KeyCodes.GHOSTTY_KEY_PAGE_UP : KeyCodes.GHOSTTY_KEY_PAGE_DOWN;
+                            mods = KeyCodes.MODS_CTRL;
+                            break;
+                        case "ARROW":
+                            key = code == KeyEvent.KEYCODE_VOLUME_UP
+                                    ? KeyCodes.GHOSTTY_KEY_ARROW_UP : KeyCodes.GHOSTTY_KEY_ARROW_DOWN;
+                            break;
+                        default:
+                            key = code == KeyEvent.KEYCODE_VOLUME_UP
+                                    ? KeyCodes.GHOSTTY_KEY_PAGE_UP : KeyCodes.GHOSTTY_KEY_PAGE_DOWN;
+                            mods = KeyCodes.MODS_SHIFT;
+                    }
+                    terminalView.sendSpecialKey(key, mods, null);
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean isTermuxVolumeMode() {
+        return "TERMUX".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(VolumeKeyActions.PREF_KEY, VolumeKeyActions.DEFAULT));
+    }
+
+    private boolean handleTermuxShortcut(char input) {
+        if (terminalView == null || terminalView.getSession() == null) return false;
+        char key = Character.toUpperCase(input);
+        if (key >= '1' && key <= '9') {
+            terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_F1 + key - '1', 0, null);
+            return true;
+        }
+        switch (key) {
+            case '0': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_F10, 0, null); return true;
+            case 'E': terminalView.sendRawBytes(new byte[]{27}); return true;
+            case 'T': terminalView.sendRawBytes(new byte[]{9}); return true;
+            case 'B': case 'F': case 'X':
+                terminalView.sendRawBytes(new byte[]{27, (byte) Character.toLowerCase(key)});
+                return true;
+            case 'W': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_UP, 0, null); return true;
+            case 'A': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_LEFT, 0, null); return true;
+            case 'S': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_DOWN, 0, null); return true;
+            case 'D': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_ARROW_RIGHT, 0, null); return true;
+            case 'L': terminalView.sendRawBytes(new byte[]{'|'}); return true;
+            case 'H': terminalView.sendRawBytes(new byte[]{'~'}); return true;
+            case 'U': terminalView.sendRawBytes(new byte[]{'_'}); return true;
+            case 'P': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_UP, 0, null); return true;
+            case 'N': terminalView.sendSpecialKey(KeyCodes.GHOSTTY_KEY_PAGE_DOWN, 0, null); return true;
+            case '.': terminalView.sendRawBytes(new byte[]{28}); return true;
+            case 'V':
+                AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                if (audio != null) audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI);
+                return true;
+            case 'Q':
+                extraKeysVisible = true;
+                updateSelectionBar(terminalView.hasSelection());
+                return true;
+            case 'K':
+                extraKeysVisible = !extraKeysVisible;
+                updateSelectionBar(terminalView.hasSelection());
+                return true;
+            default: return false;
+        }
+    }
+
+    @Override
     protected void onPause() {
+        volumeUpHeld = false;
+        volumeDownHeld = false;
+        if (terminalView != null) terminalView.setExternalCtrlHeld(false);
         terminalUiResumed = false;
         if (terminalService != null) terminalService.setTerminalUiState(false, false);
         super.onPause();

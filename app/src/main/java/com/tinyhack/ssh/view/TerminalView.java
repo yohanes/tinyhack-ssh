@@ -85,7 +85,28 @@ public class TerminalView extends View implements TerminalSession.Listener {
     private Typeface boldItalicTypeface;
 
     private boolean isCtrlActive = false;
+    private boolean externalCtrlHeld = false;
+    private VolumeShortcutListener volumeShortcutListener;
+
+    /** Intercepts Termux-style Volume Up chords from the soft keyboard. */
+    public interface VolumeShortcutListener {
+        boolean onText(String text);
+        boolean onKeyDown(int keyCode, KeyEvent event);
+    }
+
+    public void setVolumeShortcutListener(VolumeShortcutListener listener) {
+        volumeShortcutListener = listener;
+    }
+
+    public boolean handleVolumeShortcutText(String text) {
+        return volumeShortcutListener != null && volumeShortcutListener.onText(text);
+    }
+
+    public void setExternalCtrlHeld(boolean held) {
+        externalCtrlHeld = held;
+    }
     private boolean isAltActive = false;
+    private boolean isShiftActive = false;
 
     private boolean cursorBlinkState = true;
     private final Handler blinkHandler = new Handler(Looper.getMainLooper());
@@ -142,6 +163,11 @@ public class TerminalView extends View implements TerminalSession.Listener {
 
     /** True while a native text selection exists and handles are shown. */
     private boolean selectionActive = false;
+    // A full-height vertical divider in an alternate-screen TUI defines a
+    // pane. Keep multi-row selection inside the pane where it began.
+    private int selectionPaneLeft = -1;
+    private int selectionPaneRight = -1;
+    private int[] paneSelectionViewport;
     private int draggingHandle = HANDLE_NONE;
     private float handleGrabOffsetX = 0f;
     private float handleGrabOffsetY = 0f;
@@ -154,10 +180,6 @@ public class TerminalView extends View implements TerminalSession.Listener {
     private float selStartHandleX = -1f, selStartHandleY = -1f;
     private float selEndHandleX = -1f, selEndHandleY = -1f;
     private boolean selStartHandleVisible = false, selEndHandleVisible = false;
-
-    // Viewport pinning while selecting: keep the same content on screen when
-    // new output arrives instead of following it (Termux behavior).
-    private long prevScrollTotal = -1, prevScrollOffset = -1, prevScrollLen = -1;
 
     private final Runnable handleAutoScrollRunnable = new Runnable() {
         @Override
@@ -581,9 +603,6 @@ public class TerminalView extends View implements TerminalSession.Listener {
         if (this.session != null) {
             this.session.clearSelection();
         }
-        prevScrollTotal = -1;
-        prevScrollOffset = -1;
-        prevScrollLen = -1;
         if (this.session != null) {
             this.session.setListener(this);
             int w = getWidth();
@@ -700,7 +719,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
     }
 
     public interface ModifierStateListener {
-        void onModifierStateChanged(boolean ctrlActive, boolean altActive, boolean escActive);
+        void onModifierStateChanged(boolean ctrlActive, boolean altActive, boolean shiftActive, boolean escActive);
     }
 
     private ModifierStateListener modifierStateListener;
@@ -711,7 +730,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
 
     private void notifyModifierState() {
         if (modifierStateListener != null) {
-            modifierStateListener.onModifierStateChanged(isCtrlActive, isAltActive, isEscActive);
+            modifierStateListener.onModifierStateChanged(isCtrlActive, isAltActive, isShiftActive, isEscActive);
         }
     }
 
@@ -735,6 +754,13 @@ public class TerminalView extends View implements TerminalSession.Listener {
 
     public boolean isAltActive() {
         return isAltActive;
+    }
+
+    public void setShiftActive(boolean active) {
+        if (isShiftActive != active) {
+            isShiftActive = active;
+            notifyModifierState();
+        }
     }
 
     public void setEscActive(boolean active) {
@@ -936,6 +962,8 @@ public class TerminalView extends View implements TerminalSession.Listener {
         if (session != null) {
             session.clearSelection();
         }
+        selectionPaneLeft = selectionPaneRight = -1;
+        paneSelectionViewport = null;
         setSelectionActive(false);
     }
 
@@ -955,6 +983,8 @@ public class TerminalView extends View implements TerminalSession.Listener {
             stopHandleDrag();
             selStartHandleVisible = false;
             selEndHandleVisible = false;
+            selectionPaneLeft = selectionPaneRight = -1;
+            paneSelectionViewport = null;
         }
         if (selectionListener != null) {
             selectionListener.onSelectionActiveChanged(active);
@@ -967,6 +997,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
         if (session == null) return;
         int col = clampCol(x);
         int row = clampRow(y);
+        detectSelectionPane(col);
         int[] sel = session.selectWord(col, row);
         if (sel == null) {
             // Whitespace / unresolvable cell: anchor an empty selection so the
@@ -974,6 +1005,39 @@ public class TerminalView extends View implements TerminalSession.Listener {
             session.setSelection(col, row, col, row, false);
         }
         setSelectionActive(true);
+    }
+
+    private static boolean isVerticalDivider(char c) {
+        return c == '│' || c == '┃' || c == '║' || c == '|' || c == '▏' || c == '▕';
+    }
+
+    private void detectSelectionPane(int selectedCol) {
+        selectionPaneLeft = selectionPaneRight = -1;
+        paneSelectionViewport = null;
+        if (!renderFrame.altScreenActive || renderFrame.chars == null) return;
+        int cols = renderFrame.cols;
+        int rows = renderFrame.rows;
+        if (cols < 16 || rows < 8 || selectedCol < 0 || selectedCol >= cols) return;
+
+        int left = 0;
+        int right = cols - 1;
+        boolean found = false;
+        int minimum = Math.max(5, (rows - 2) * 2 / 3);
+        for (int c = 1; c < cols - 1; c++) {
+            int count = 0;
+            for (int r = 1; r < rows - 1; r++) {
+                if (isVerticalDivider(renderFrame.chars[r * cols + c])) count++;
+            }
+            if (count < minimum) continue;
+            found = true;
+            if (c < selectedCol) left = Math.max(left, c + 1);
+            else if (c > selectedCol) right = Math.min(right, c - 1);
+            else return; // The press landed on the divider itself.
+        }
+        if (found && right - left >= 3) {
+            selectionPaneLeft = left;
+            selectionPaneRight = right;
+        }
     }
 
     private float handleRadiusPx() {
@@ -1055,6 +1119,9 @@ public class TerminalView extends View implements TerminalSession.Listener {
         // The handle circle sits on the bottom corner of its endpoint cell:
         // nudge by half a cell so the corner maps back to the cell itself.
         int col = clampCol(draggingHandle == HANDLE_START ? cx + cellWidth * 0.5f : cx - cellWidth * 0.5f);
+        if (selectionPaneLeft >= 0) {
+            col = Math.max(selectionPaneLeft, Math.min(selectionPaneRight, col));
+        }
         int row = clampRow(cy - cellHeight * 0.5f);
 
         int[] sel = session.getSelectionViewport();
@@ -1070,29 +1137,16 @@ public class TerminalView extends View implements TerminalSession.Listener {
         invalidate();
     }
 
-    /**
-     * Refresh selection handle anchors from the (text-anchored, tracked)
-     * native selection, and keep the viewport pinned while selecting so new
-     * output does not scroll the selection away.
-     */
+    /** Refresh selection handles without changing the user's scroll position. */
     private void updateSelectionState() {
         if (selectionActive && session != null) {
-            if (prevScrollTotal > 0
-                    && renderFrame.scrollTotal > prevScrollTotal
-                    && prevScrollOffset + prevScrollLen >= prevScrollTotal) {
-                // Viewport was following the output; pin it to keep the same
-                // content (and selection) on screen.
-                long target = Math.min(prevScrollOffset,
-                        Math.max(0, renderFrame.scrollTotal - renderFrame.scrollLen));
-                session.scrollToRow((int) target);
-            }
-
             int[] sel = session.getSelectionViewport();
             if (sel == null) {
                 // Native selection disappeared (cleared by the app, pruned
                 // history, screen switch) — dismiss the handles.
                 setSelectionActive(false);
             } else {
+                paneSelectionViewport = selectionPaneLeft >= 0 && sel[1] != sel[3] ? sel : null;
                 selStartHandleX = sel[0] * cellWidth;
                 selStartHandleY = (sel[1] + 1) * cellHeight;
                 selEndHandleX = (sel[2] + 1) * cellWidth;
@@ -1101,9 +1155,6 @@ public class TerminalView extends View implements TerminalSession.Listener {
                 selEndHandleVisible = (sel[4] & 2) != 0;
             }
         }
-        prevScrollTotal = renderFrame.scrollTotal;
-        prevScrollOffset = renderFrame.scrollOffset;
-        prevScrollLen = renderFrame.scrollLen;
     }
 
     private void drawSelectionHandles(Canvas canvas) {
@@ -1127,7 +1178,11 @@ public class TerminalView extends View implements TerminalSession.Listener {
      */
     public boolean copySelection() {
         if (session == null) return false;
-        String text = session.getSelectionText();
+        int[] paneSel = selectionPaneLeft >= 0 ? session.getSelectionViewport() : null;
+        String text = paneSel != null && paneSel[1] != paneSel[3]
+                ? session.getPaneSelectionText(paneSel[0], paneSel[1], paneSel[2], paneSel[3],
+                        selectionPaneLeft, selectionPaneRight)
+                : session.getSelectionText();
         if (text == null || text.isEmpty()) {
             // Try hasSelection check to avoid empty copy
             if (!session.hasSelection()) {
@@ -1619,6 +1674,12 @@ public class TerminalView extends View implements TerminalSession.Listener {
                 int bg = bgColors[idx];
                 int flags = styleFlags[idx];
                 boolean isSelected = (flags & (1 << 8)) != 0;
+                if (paneSelectionViewport != null) {
+                    int[] sel = paneSelectionViewport;
+                    int first = r == sel[1] ? sel[0] : selectionPaneLeft;
+                    int last = r == sel[3] ? sel[2] : selectionPaneRight;
+                    isSelected = r >= sel[1] && r <= sel[3] && c >= first && c <= last;
+                }
                 boolean isInverse = (flags & (1 << 5)) != 0;
 
                 if (isInverse) {
@@ -2114,6 +2175,10 @@ public class TerminalView extends View implements TerminalSession.Listener {
                 return super.onKeyDown(keyCode, event);
         }
 
+        if (volumeShortcutListener != null && volumeShortcutListener.onKeyDown(keyCode, event)) {
+            return true;
+        }
+
         // Semantic prompt navigation: Ctrl+Shift+Up / Down
         if (event.isCtrlPressed() && event.isShiftPressed()) {
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
@@ -2130,13 +2195,14 @@ public class TerminalView extends View implements TerminalSession.Listener {
         }
 
         int mods = 0;
-        if (event.isShiftPressed()) mods |= KeyCodes.MODS_SHIFT;
-        if (event.isCtrlPressed() || isCtrlActive) mods |= KeyCodes.MODS_CTRL;
+        if (event.isShiftPressed() || isShiftActive) mods |= KeyCodes.MODS_SHIFT;
+        if (event.isCtrlPressed() || isCtrlActive || externalCtrlHeld) mods |= KeyCodes.MODS_CTRL;
         if (event.isAltPressed() || isAltActive) mods |= KeyCodes.MODS_ALT;
         if (event.isMetaPressed()) mods |= KeyCodes.MODS_SUPER;
 
         int ghosttyKey = KeyCodes.mapAndroidKeyCode(keyCode);
-        int unicodeChar = event.getUnicodeChar(event.getMetaState());
+        int unicodeChar = event.getUnicodeChar(event.getMetaState()
+                | (isShiftActive ? KeyEvent.META_SHIFT_ON : 0));
         String text = null;
         if (unicodeChar > 0 && unicodeChar < 0x10000 && !Character.isISOControl(unicodeChar)) {
             text = String.valueOf((char) unicodeChar);
@@ -2145,9 +2211,10 @@ public class TerminalView extends View implements TerminalSession.Listener {
         boolean wasEsc = isEscActive;
 
         // Auto-reset sticky modifiers after key press, cancelling ESC timeout if needed
-        if (isCtrlActive || isAltActive || isEscActive) {
+        if (isCtrlActive || isAltActive || isShiftActive || isEscActive) {
             isCtrlActive = false;
             isAltActive = false;
+            isShiftActive = false;
             if (isEscActive) {
                 cancelEscTimeout();
                 isEscActive = false;
@@ -2188,13 +2255,15 @@ public class TerminalView extends View implements TerminalSession.Listener {
             }
 
             int finalMods = mods;
-            if (isCtrlActive) finalMods |= KeyCodes.MODS_CTRL;
+            if (isCtrlActive || externalCtrlHeld) finalMods |= KeyCodes.MODS_CTRL;
             if (isAltActive) finalMods |= KeyCodes.MODS_ALT;
+            if (isShiftActive) finalMods |= KeyCodes.MODS_SHIFT;
             boolean wasEsc = isEscActive;
 
-            if (isCtrlActive || isAltActive || isEscActive) {
+            if (isCtrlActive || isAltActive || isShiftActive || isEscActive) {
                 isCtrlActive = false;
                 isAltActive = false;
+                isShiftActive = false;
                 if (isEscActive) {
                     cancelEscTimeout();
                     isEscActive = false;
@@ -2227,14 +2296,17 @@ public class TerminalView extends View implements TerminalSession.Listener {
     }
 
     public void sendText(String text) {
-        if (session == null || text == null || text.isEmpty()) return;        boolean ctrl = isCtrlActive;
+        if (session == null || text == null || text.isEmpty()) return;
+        boolean ctrl = isCtrlActive || externalCtrlHeld;
         boolean alt = isAltActive;
+        boolean shift = isShiftActive;
         boolean wasEsc = isEscActive;
 
         // Sticky modifiers are consumed by the next input (same as key events)
-        if (ctrl || alt || wasEsc) {
+        if (isCtrlActive || alt || shift || wasEsc) {
             isCtrlActive = false;
             isAltActive = false;
+            isShiftActive = false;
             if (isEscActive) {
                 cancelEscTimeout();
                 isEscActive = false;
@@ -2242,7 +2314,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
             notifyModifierState();
         }
 
-        String out = applyModifiers(text, ctrl, alt);
+        String out = applyModifiers(shift ? text.toUpperCase(java.util.Locale.ROOT) : text, ctrl, alt);
         if (wasEsc && !text.isEmpty()) {
             // ESC arrived within timeout: send ESC before the text
             session.write("\u001b" + out);

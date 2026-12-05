@@ -77,9 +77,11 @@
 +#endif /* !defined(__ANDROID__) */
 --- a/openbsd-compat/xcrypt.c
 +++ b/openbsd-compat/xcrypt.c
-@@ -115,0 +116,2 @@
-+# elif defined(__ANDROID__)
+@@ -117 +117,3 @@
+-#if defined(__hpux) && !defined(HAVE_SECUREWARE)
++#if defined(__ANDROID__)
 +	crypted = NULL;
++#elif defined(__hpux) && !defined(HAVE_SECUREWARE)
 --- a/ssh-agent.c
 +++ b/ssh-agent.c
 @@ -2284,0 +2285,5 @@

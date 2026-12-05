@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <poll.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <errno.h>
@@ -1773,6 +1774,67 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeGetSelectionText(
         env->DeleteLocalRef(strCls);
     }
     return jstr;
+}
+
+// A TUI can put independent panes on one terminal grid. A linear selection
+// crosses the other pane on intermediate rows, so format each selected row
+// with the pane's column bounds instead.
+JNIEXPORT jstring JNICALL
+Java_com_tinyhack_ssh_terminal_NativeBridge_nativeGetPaneSelectionText(
+    JNIEnv* env, jclass clazz, jlong sessionPtr, jint startCol, jint startRow,
+    jint endCol, jint endRow, jint paneLeft, jint paneRight)
+{
+    (void)clazz;
+    auto* session = reinterpret_cast<NativeSession*>(sessionPtr);
+    if (!session || session->is_closed.load() || !session->terminal) return env->NewStringUTF("");
+    std::lock_guard<std::mutex> lock(session->session_mutex);
+
+    int rows = session->rows;
+    int cols = session->cols;
+    if (rows <= 0 || cols <= 0 || startRow < 0 || endRow >= rows ||
+        startRow > endRow || paneLeft < 0 || paneRight >= cols || paneLeft > paneRight) {
+        return env->NewStringUTF("");
+    }
+
+    std::string result;
+    for (int row = startRow; row <= endRow; row++) {
+        int first = row == startRow ? startCol : paneLeft;
+        int last = row == endRow ? endCol : paneRight;
+        first = std::max(paneLeft, std::min(first, paneRight));
+        last = std::max(paneLeft, std::min(last, paneRight));
+        if (first > last) continue;
+
+        GhosttyPoint a = {}, b = {};
+        a.tag = b.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+        a.value.coordinate.x = static_cast<uint16_t>(first);
+        a.value.coordinate.y = static_cast<uint32_t>(row);
+        b.value.coordinate.x = static_cast<uint16_t>(last);
+        b.value.coordinate.y = static_cast<uint32_t>(row);
+        GhosttySelection lineSelection = {};
+        if (ghostty_terminal_grid_ref(session->terminal, a, &lineSelection.start) != GHOSTTY_SUCCESS ||
+            ghostty_terminal_grid_ref(session->terminal, b, &lineSelection.end) != GHOSTTY_SUCCESS) {
+            continue;
+        }
+        std::string line;
+        if (!format_terminal_text(session->terminal, GHOSTTY_FORMATTER_FORMAT_PLAIN,
+                                  false, true, &lineSelection, line)) continue;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (row > startRow) result.push_back('\n');
+        result += line;
+    }
+
+    jbyteArray bytes = env->NewByteArray(static_cast<jsize>(result.size()));
+    if (!bytes) return env->NewStringUTF("");
+    if (!result.empty()) env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(result.size()),
+                                                  reinterpret_cast<const jbyte*>(result.data()));
+    jclass stringClass = env->FindClass("java/lang/String");
+    jmethodID constructor = env->GetMethodID(stringClass, "<init>", "([BLjava/lang/String;)V");
+    jstring charset = env->NewStringUTF("UTF-8");
+    jstring output = static_cast<jstring>(env->NewObject(stringClass, constructor, bytes, charset));
+    env->DeleteLocalRef(bytes);
+    env->DeleteLocalRef(charset);
+    env->DeleteLocalRef(stringClass);
+    return output;
 }
 
 JNIEXPORT jstring JNICALL

@@ -17,6 +17,8 @@ public class TerminalInputConnection extends BaseInputConnection {
     public boolean commitText(CharSequence text, int newCursorPosition) {
         if (text == null || text.length() == 0) return true;
 
+        if (terminalView.handleVolumeShortcutText(text.toString())) return true;
+
         if (terminalView.isCtrlActive() || terminalView.isAltActive()) {
             for (int i = 0; i < text.length(); i++) {
                 char c = text.charAt(i);

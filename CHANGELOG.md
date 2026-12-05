@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.5.0 (version code 13) — selection, shortcuts, and updated userland, 2026-12-05
+
+- Keep the terminal viewport height fixed during text selection so scrollback text and selection handles stay aligned.
+- Keep multi-row selection inside its starting pane in full-screen terminal apps with a vertical divider; copied text follows the same pane bounds.
+- Add Shift, Ctrl, and Alt to NAV; order the navigation keys as Page Up, Page Down, Home, End.
+- Add a visual shortcut set editor for adding, reordering, editing, and removing sets and keys, including defaults such as MOD and the fullscreen key row; add configurable hardware volume-key actions. Termux Compatible is the default, with Volume Down as Ctrl and Volume Up as a shortcut prefix. The Settings summary now shows the selected action.
+- Update OpenSSL to 3.5.10, OpenSSH to 10.6p2, rsync to 3.5.2, cloudflared to 2026.12.0, and zlib to 1.4; relink curl and Mosh against OpenSSL 3.5.10. BusyBox 1.38.0, curl 8.23.0, and Bash 5.3.20 remain current upstream releases.
+
 ## 1.4.0 (version code 12) — libghostty-vt 1.0, downloaded Linux images, 2026-11-08
 
 - Update the terminal core to libghostty-vt 1.0.0 (tag `vt-1.0.0`,
