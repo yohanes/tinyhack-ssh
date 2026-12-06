@@ -38,6 +38,13 @@ public class SshAgentActivity extends AppCompatActivity {
     private SshAgentManager agentManager;
     private AgentKeysAdapter agentAdapter;
     private AvailableKeysAdapter availableAdapter;
+    private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
+
+    @Override
+    protected void onDestroy() {
+        worker.shutdownNow();
+        super.onDestroy();
+    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -82,15 +89,19 @@ public class SshAgentActivity extends AppCompatActivity {
         });
 
         btnStartStop.setOnClickListener(v -> {
-            Executors.newSingleThreadExecutor().execute(() -> {
+            worker.execute(() -> {
                 boolean running = agentManager.isAgentRunning();
                 if (running) {
                     agentManager.stopAgent();
                 } else {
                     boolean ok = agentManager.startAgent();
-                    if (!ok) runOnUiThread(() -> Toast.makeText(this, "Failed to start agent", Toast.LENGTH_SHORT).show());
+                    if (!ok) runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) Toast.makeText(this, "Failed to start agent", Toast.LENGTH_SHORT).show();
+                    });
                 }
-                runOnUiThread(this::refreshAll);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) refreshAll();
+                });
             });
         });
 
@@ -102,7 +113,7 @@ public class SshAgentActivity extends AppCompatActivity {
                 agentManager.setLocked(true);
                 Toast.makeText(this, "Agent locked", Toast.LENGTH_SHORT).show();
             }
-            updateUi();
+            refreshAll();
         });
 
         btnAddAll.setOnClickListener(v -> {
@@ -114,9 +125,10 @@ public class SshAgentActivity extends AppCompatActivity {
         });
 
         btnRemoveAll.setOnClickListener(v -> {
-            Executors.newSingleThreadExecutor().execute(() -> {
+            worker.execute(() -> {
                 boolean ok = agentManager.removeAllKeys();
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (ok) Toast.makeText(this, "All keys removed", Toast.LENGTH_SHORT).show();
                     else Toast.makeText(this, "Failed to remove (no agent?)", Toast.LENGTH_SHORT).show();
                     refreshAll();
@@ -128,9 +140,15 @@ public class SshAgentActivity extends AppCompatActivity {
     }
 
     private void doAddSingleKey(SshKeyInfo key) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            boolean ok = agentManager.addKey(key.getPrivateFile().getAbsolutePath(), null);
+        if (key == null || key.getPrivateFile() == null) {
+            Toast.makeText(this, "No private key file for " + (key != null ? key.getName() : "key"), Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String path = key.getPrivateFile().getAbsolutePath();
+        worker.execute(() -> {
+            boolean ok = agentManager.addKey(path, null);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (ok) {
                     Toast.makeText(this, "Added " + key.getName(), Toast.LENGTH_SHORT).show();
                     refreshAll();
@@ -142,9 +160,10 @@ public class SshAgentActivity extends AppCompatActivity {
     }
 
     private void doAddAll() {
-        Executors.newSingleThreadExecutor().execute(() -> {
+        worker.execute(() -> {
             boolean ok = agentManager.addAllKeys();
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (ok) Toast.makeText(this, "Keys added to agent", Toast.LENGTH_SHORT).show();
                 else Toast.makeText(this, "Some keys failed (check passphrase?)", Toast.LENGTH_LONG).show();
                 refreshAll();
@@ -154,7 +173,7 @@ public class SshAgentActivity extends AppCompatActivity {
 
     private void refreshAll() {
         updateUi();
-        Executors.newSingleThreadExecutor().execute(() -> {
+        worker.execute(() -> {
             List<SshAgentManager.AgentKeyInfo> loaded = agentManager.listKeys();
             List<SshKeyInfo> available = SshKeyManager.listKeys(this);
             Set<String> loadedFps = new HashSet<>();
@@ -162,6 +181,7 @@ public class SshAgentActivity extends AppCompatActivity {
                 if (k.fingerprint != null && !k.fingerprint.isEmpty()) loadedFps.add(k.fingerprint);
             }
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 agentAdapter.setKeys(loaded);
                 textLoadedEmpty.setVisibility(loaded.isEmpty() ? View.VISIBLE : View.GONE);
                 recyclerAgent.setVisibility(loaded.isEmpty() ? View.GONE : View.VISIBLE);

@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 
 public class RenderFrame {
     public static final int MAX_KITTY_PLACEMENTS = 16;
+    public long ownerSessionPtr = 0;
     public int cols = 80;
     public int rows = 24;
     public int cursorX = 0;
@@ -57,6 +58,9 @@ public class RenderFrame {
     public final int[] kittyZ = new int[MAX_KITTY_PLACEMENTS];
 
     public void ensureCapacity(int newCols, int newRows) {
+        if (this.cols != newCols || this.rows != newRows) {
+            this.ownerSessionPtr = 0;
+        }
         this.cols = newCols;
         this.rows = newRows;
         int total = newCols * newRows;

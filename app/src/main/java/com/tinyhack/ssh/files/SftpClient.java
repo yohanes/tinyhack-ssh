@@ -181,7 +181,8 @@ public final class SftpClient implements AutoCloseable {
                 }
                 if (p.type != FXP_NAME) throw unexpected(p);
                 for (Name n : readNames(p)) {
-                    if (n.filename.equals(".") || n.filename.equals("..")) continue;
+                    if (n.filename.isEmpty() || n.filename.equals(".") || n.filename.equals("..")
+                            || n.filename.indexOf('/') >= 0 || n.filename.indexOf('\0') >= 0) continue;
                     out.add(n);
                 }
             }
@@ -228,7 +229,7 @@ public final class SftpClient implements AutoCloseable {
                 }
                 if (p.type != FXP_DATA) throw unexpected(p);
                 int len = p.u32();
-                if (len < 0 || len > p.remaining()) throw new IOException("Bad DATA packet");
+                if (len <= 0 || len > p.remaining()) throw new IOException("Bad DATA packet");
                 dst.write(p.data, p.pos, len);
                 p.pos += len;
                 offset += len;
@@ -322,6 +323,7 @@ public final class SftpClient implements AutoCloseable {
         }
         if ((flags & ATTR_EXTENDED) != 0) {
             int n = p.u32();
+            if (n < 0 || n > 10000) throw new IOException("Bad extended attribute count");
             for (int i = 0; i < n; i++) {
                 p.bytes();
                 p.bytes();

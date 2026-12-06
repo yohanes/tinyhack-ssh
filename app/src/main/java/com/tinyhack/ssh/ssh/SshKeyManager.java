@@ -41,7 +41,7 @@ public class SshKeyManager {
      * Key names become filenames inside ~/.ssh: reject path traversal and
      * shell/hostile characters up front. Must start alphanumeric.
      */
-    static boolean isSafeKeyName(String name) {
+    public static boolean isSafeKeyName(String name) {
         return name != null && !name.isEmpty() && name.length() <= 128
                 && name.matches("[A-Za-z0-9][A-Za-z0-9._+-]*");
     }
@@ -50,16 +50,35 @@ public class SshKeyManager {
     // Askpass helper is libaskpass.so in nativeLibraryDir (data-dir scripts are
     // not executable under targetSdk 29+ SELinux policy).
 
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+
+    private static File writeSecretFile0600(File dir, String prefix, byte[] content) throws IOException {
+        dir.mkdirs();
+        try { android.system.Os.chmod(dir.getAbsolutePath(), 0700); } catch (Exception ignored) {}
+        byte[] rand = new byte[12];
+        RANDOM.nextBytes(rand);
+        StringBuilder hex = new StringBuilder(24);
+        for (byte b : rand) hex.append(String.format(Locale.US, "%02x", b & 0xff));
+        File file = new File(dir, prefix + hex);
+        try {
+            java.io.FileDescriptor fd = android.system.Os.open(
+                    file.getAbsolutePath(),
+                    android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_CREAT | android.system.OsConstants.O_EXCL,
+                    0600);
+            try (FileOutputStream fos = new FileOutputStream(fd)) {
+                fos.write(content);
+                fos.write('\n');
+                fos.flush();
+            }
+            return file;
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("Failed to create secret file: " + e.getMessage(), e);
+        }
+    }
+
     static File writePassphraseFile(Context context, String passphrase) throws IOException {
         File tmpDir = new File(context.getFilesDir(), "tmp");
-        tmpDir.mkdirs();
-        File passFile = new File(tmpDir, "askpass.pass." + android.os.Process.myPid() + "." + System.nanoTime());
-        try (FileOutputStream fos = new FileOutputStream(passFile)) {
-            fos.write(passphrase.getBytes(StandardCharsets.UTF_8));
-            fos.write('\n');
-        }
-        try { android.system.Os.chmod(passFile.getAbsolutePath(), 0600); } catch (Exception ignored) {}
-        return passFile;
+        return writeSecretFile0600(tmpDir, "askpass.pass.", passphrase.getBytes(StandardCharsets.UTF_8));
     }
 
     static void applyAskpassEnv(Context context, ProcessBuilder pb, File passFile) {
@@ -72,8 +91,17 @@ public class SshKeyManager {
 
     static void wipePassphraseFile(File passFile) {
         if (passFile == null) return;
-        try (FileOutputStream fos = new FileOutputStream(passFile)) {
-            fos.write(new byte[64]);
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(passFile, "rw")) {
+            long len = Math.max(64L, raf.length());
+            raf.seek(0);
+            byte[] zeros = new byte[256];
+            long remaining = len;
+            while (remaining > 0) {
+                int chunk = (int) Math.min(zeros.length, remaining);
+                raf.write(zeros, 0, chunk);
+                remaining -= chunk;
+            }
+            raf.getFD().sync();
         } catch (Exception ignored) {
         }
         try { passFile.delete(); } catch (Exception ignored) {}
@@ -164,6 +192,10 @@ public class SshKeyManager {
         }
         File sshDir = getSshDir(context);
         File keyFile = new File(sshDir, name);
+        if (keyFile.exists()) {
+            SafeLog.w(TAG, "Refusing to overwrite existing key: " + name);
+            return false;
+        }
 
         String sshKeygenPath = context.getApplicationInfo().nativeLibraryDir + "/libssh-keygen.so";
         if (!new File(sshKeygenPath).exists()) {
@@ -203,15 +235,27 @@ public class SshKeyManager {
             }
             pb.redirectErrorStream(true);
             Process process = pb.start();
+            try { process.getOutputStream().close(); } catch (IOException ignored) {}
 
             StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line).append("\n");
-                }
+            Thread readerThread = new Thread(() -> {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line).append("\n");
+                    }
+                } catch (IOException ignored) {}
+            }, "ssh-keygen-read");
+            readerThread.start();
+            boolean finished = process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                readerThread.join(1000);
+                SafeLog.e(TAG, "ssh-keygen timed out");
+                return false;
             }
-            int exitCode = process.waitFor();
+            readerThread.join(1000);
+            int exitCode = process.exitValue();
             SafeLog.d(TAG, "ssh-keygen exit=" + exitCode + ", out=" + sb);
             if (exitCode == 0) {
                 try {
@@ -396,19 +440,18 @@ public class SshKeyManager {
         File sshDir = getSshDir(context);
         File privFile = new File(sshDir, name);
         File pubFile = new File(sshDir, name + ".pub");
+        if (privFile.exists()) {
+            SafeLog.w(TAG, "Refusing to overwrite existing key: " + name);
+            return false;
+        }
 
+        File tmpPriv = null;
         try {
             if (privateKeyContent == null || privateKeyContent.trim().isEmpty()) {
                 SafeLog.w(TAG, "Import requires a private key");
                 return false;
             }
-            try (FileOutputStream fos = new FileOutputStream(privFile)) {
-                fos.write(privateKeyContent.trim().getBytes(StandardCharsets.UTF_8));
-                fos.write('\n');
-            }
-            try {
-                android.system.Os.chmod(privFile.getAbsolutePath(), 0600);
-            } catch (Exception ignored) {}
+            tmpPriv = writeSecretFile0600(sshDir, ".import.", privateKeyContent.trim().getBytes(StandardCharsets.UTF_8));
 
             // Validate by deriving the public key with ssh-keygen -y; also
             // catches a provided public key that doesn't match the private one.
@@ -416,26 +459,39 @@ public class SshKeyManager {
             if (!new File(sshKeygenPath).exists()) {
                 sshKeygenPath = new File(context.getFilesDir(), "usr/bin/ssh-keygen").getAbsolutePath();
             }
-            Process process = new ProcessBuilder(sshKeygenPath, "-y", "-f", privFile.getAbsolutePath())
-                    .redirectErrorStream(true)
-                    .start();
+            ProcessBuilder pb = new ProcessBuilder(sshKeygenPath, "-y", "-f", tmpPriv.getAbsolutePath());
+            pb.environment().put("SSH_ASKPASS_REQUIRE", "never");
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+            try { process.getOutputStream().close(); } catch (IOException ignored) {}
             StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line).append("\n");
-                }
+            Thread readerThread = new Thread(() -> {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line).append("\n");
+                    }
+                } catch (IOException ignored) {}
+            }, "ssh-keygen-import-read");
+            readerThread.start();
+            boolean finished = process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                readerThread.join(1000);
+                SafeLog.w(TAG, "Imported private key validation timed out");
+                return false;
             }
-            boolean valid = process.waitFor() == 0;
+            readerThread.join(1000);
+            boolean valid = process.exitValue() == 0;
             String derived = sb.toString().trim();
 
             if (!valid || derived.isEmpty()) {
                 SafeLog.w(TAG, "Imported private key failed validation, removing");
-                privFile.delete();
                 return false;
             }
 
             String[] derivedParts = derived.split("\\s+");
+            String pubToWrite;
             if (publicKeyContent != null && !publicKeyContent.trim().isEmpty()) {
                 String[] providedParts = publicKeyContent.trim().split("\\s+");
                 boolean matches = providedParts.length >= 2
@@ -443,18 +499,22 @@ public class SshKeyManager {
                         && providedParts[1].equals(derivedParts[1]);
                 if (!matches) {
                     SafeLog.w(TAG, "Provided public key does not match private key, removing");
-                    privFile.delete();
                     return false;
                 }
-                try (FileOutputStream fos = new FileOutputStream(pubFile)) {
-                    fos.write(publicKeyContent.trim().getBytes(StandardCharsets.UTF_8));
-                    fos.write('\n');
-                }
+                pubToWrite = publicKeyContent.trim();
             } else {
-                try (FileOutputStream fos = new FileOutputStream(pubFile)) {
-                    fos.write(derived.getBytes(StandardCharsets.UTF_8));
-                    fos.write('\n');
-                }
+                pubToWrite = derived;
+            }
+
+            if (!tmpPriv.renameTo(privFile)) {
+                SafeLog.e(TAG, "Failed to move validated key into place");
+                return false;
+            }
+            tmpPriv = null;
+            try { android.system.Os.chmod(privFile.getAbsolutePath(), 0600); } catch (Exception ignored) {}
+            try (FileOutputStream fos = new FileOutputStream(pubFile)) {
+                fos.write(pubToWrite.getBytes(StandardCharsets.UTF_8));
+                fos.write('\n');
             }
             try {
                 android.system.Os.chmod(pubFile.getAbsolutePath(), 0644);
@@ -462,8 +522,9 @@ public class SshKeyManager {
             return true;
         } catch (Exception e) {
             SafeLog.e(TAG, "Failed to import key", e);
-            privFile.delete();
             return false;
+        } finally {
+            if (tmpPriv != null) wipePassphraseFile(tmpPriv);
         }
     }
 

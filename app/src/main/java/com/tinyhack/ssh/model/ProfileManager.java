@@ -74,20 +74,23 @@ public class ProfileManager {
             }
             return list;
         } catch (Exception e) {
-            SafeLog.e(TAG, "Failed to parse profiles json", e);
-            return createDefaultProfiles();
+            SafeLog.e(TAG, "Failed to parse profiles json; preserving stored data", e);
+            return buildDefaultProfiles();
         }
     }
 
-    private List<ConnectionProfile> createDefaultProfiles() {
+    private List<ConnectionProfile> buildDefaultProfiles() {
         List<ConnectionProfile> list = new ArrayList<>();
         ConnectionProfile local = new ConnectionProfile("Local shell", ConnectionProfile.Type.LOCAL);
         local.setShell(null);
         local.setCwd(null);
         local.setColor(0xFF4D90FE);
         list.add(local);
-        // Example SSH placeholder - user can edit
-        // We don't auto-add SSH example to keep UI clean; but could add commented.
+        return list;
+    }
+
+    private List<ConnectionProfile> createDefaultProfiles() {
+        List<ConnectionProfile> list = buildDefaultProfiles();
         saveProfiles(list);
         return list;
     }
@@ -102,12 +105,18 @@ public class ProfileManager {
             SharedPreferences prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             prefs.edit().putString(KEY_PROFILES_JSON, json).apply();
 
-            // Also write to file for backup / inspectability
-            File f = new File(appContext.getFilesDir(), FILE_NAME);
-            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f)) {
+            // Atomic 0600 write to file for backup / inspectability
+            File dir = appContext.getFilesDir();
+            File f = new File(dir, FILE_NAME);
+            File tmp = new File(dir, FILE_NAME + ".tmp");
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
                 fos.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                SafeLog.w(TAG, "Failed to write profiles file", e);
+                fos.getFD().sync();
+            }
+            try { android.system.Os.chmod(tmp.getAbsolutePath(), 0600); } catch (Exception ignored) {}
+            if (!tmp.renameTo(f)) {
+                SafeLog.w(TAG, "Failed to atomically replace profiles file");
+                tmp.delete();
             }
         } catch (Exception e) {
             SafeLog.e(TAG, "Failed to save profiles", e);

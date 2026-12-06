@@ -648,7 +648,32 @@ public class FileManagerActivity extends AppCompatActivity implements FileListAd
 
     // ----------------------------------------------------- local file actions
 
+    private boolean isInsideSshDir(File file) {
+        try {
+            File sshDir = new File(homeDir, ".ssh").getCanonicalFile();
+            String sshPath = sshDir.getPath();
+            String filePath = file.getCanonicalPath();
+            return filePath.equals(sshPath) || filePath.startsWith(sshPath + "/");
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+
     private void openFile(File file, boolean forceChooser) {
+        if (isInsideSshDir(file) && !file.getName().endsWith(".pub")) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Sensitive SSH file")
+                    .setMessage("Opening '" + file.getName() + "' in another app grants that app read access to your SSH directory. Edit in terminal instead?")
+                    .setPositiveButton("Edit in terminal", (d, w) -> editInTerminal(file))
+                    .setNeutralButton("Open anyway", (d, w) -> openFileInternal(file, forceChooser))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        openFileInternal(file, forceChooser);
+    }
+
+    private void openFileInternal(File file, boolean forceChooser) {
         Uri uri;
         try {
             uri = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
@@ -723,6 +748,7 @@ public class FileManagerActivity extends AppCompatActivity implements FileListAd
     private void editInTerminal(File file) {
         List<String> cmd = new ArrayList<>();
         cmd.add("vi");
+        cmd.add("--");
         cmd.add(file.getAbsolutePath());
         File parent = file.getParentFile();
         withService(s -> {

@@ -64,10 +64,18 @@ public final class FileOps {
         }
     }
 
+    private static String canonicalOrAbs(File f) {
+        try {
+            return f.getCanonicalPath();
+        } catch (IOException e) {
+            return f.getAbsolutePath();
+        }
+    }
+
     /** True when {@code dir} is {@code src} or lies inside it. */
     public static boolean isInside(File dir, File src) {
-        String d = dir.getAbsolutePath();
-        String s = src.getAbsolutePath();
+        String d = canonicalOrAbs(dir);
+        String s = canonicalOrAbs(src);
         return d.equals(s) || d.startsWith(s.endsWith("/") ? s : s + "/");
     }
 
@@ -119,7 +127,7 @@ public final class FileOps {
                 continue;
             }
             File target = new File(destDir, src.getName());
-            boolean sameLocation = target.getAbsolutePath().equals(src.getAbsolutePath());
+            boolean sameLocation = canonicalOrAbs(target).equals(canonicalOrAbs(src));
             if (move && sameLocation) continue;
             if (sameLocation || exists(target)) {
                 if (sameLocation || conflict == Conflict.KEEP_BOTH) {
@@ -136,9 +144,10 @@ public final class FileOps {
                     items[0] += (int) m[1];
                     progress.onProgress(src.getName(), done[0], total[0], items[0], itemsTotal);
                 } else {
+                    int errorsBefore = r.errors.size();
                     copyRecursive(src, target, r, done, items, total[0], itemsTotal, progress, cancel);
                     if (cancel.get()) { r.cancelled = true; break; }
-                    if (move) {
+                    if (move && r.errors.size() == errorsBefore) {
                         Result del = new Result();
                         deleteRecursive(src, del, cancel);
                         r.errors.addAll(del.errors);
@@ -175,8 +184,8 @@ public final class FileOps {
             return;
         }
         if (src.isDirectory()) {
-            if (exists(dst) && !dst.isDirectory()) {
-                throw new IOException("a file named '" + dst.getName() + "' is in the way");
+            if (isSymlink(dst) || (exists(dst) && !dst.isDirectory())) {
+                throw new IOException("a file or link named '" + dst.getName() + "' is in the way");
             }
             if (!dst.isDirectory() && !dst.mkdirs()) {
                 throw new IOException("cannot create folder " + dst.getName());
@@ -201,7 +210,8 @@ public final class FileOps {
         if (dst.isDirectory() && !isSymlink(dst)) {
             throw new IOException("a folder named '" + dst.getName() + "' is in the way");
         }
-        File tmp = new File(dst.getParentFile(), "." + dst.getName() + ".part-" + System.nanoTime());
+        File parent = dst.getParentFile();
+        File tmp = Files.createTempFile(parent.toPath(), "." + dst.getName() + ".part-", null).toFile();
         boolean ok = false;
         try (InputStream in = new FileInputStream(src);
              OutputStream out = new FileOutputStream(tmp)) {

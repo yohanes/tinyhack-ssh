@@ -25,6 +25,7 @@ public class BiometricAuthActivity extends AppCompatActivity {
     public static final String EXTRA_ALIAS = "alias";
 
     private long requestId = -1;
+    private boolean completed = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -36,6 +37,7 @@ public class BiometricAuthActivity extends AppCompatActivity {
             return;
         }
         if (!BiometricHelper.isBiometricEnrolled(this)) {
+            completed = true;
             SshAgentServer.completeBiometricAuth(requestId, false);
             Toast.makeText(this, "No fingerprint enrolled; cannot use SSH security key", Toast.LENGTH_LONG).show();
             finish();
@@ -47,12 +49,14 @@ public class BiometricAuthActivity extends AppCompatActivity {
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override
                     public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                        completed = true;
                         SshAgentServer.completeBiometricAuth(requestId, true);
                         finish();
                     }
 
                     @Override
                     public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                        completed = true;
                         SshAgentServer.completeBiometricAuth(requestId, false);
                         finish();
                     }
@@ -69,7 +73,13 @@ public class BiometricAuthActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        if (requestId >= 0) SshAgentServer.unregisterPrompt(requestId);
+        if (requestId >= 0) {
+            SshAgentServer.unregisterPrompt(requestId, this);
+            if (!completed && !isChangingConfigurations()) {
+                completed = true;
+                SshAgentServer.completeBiometricAuth(requestId, false);
+            }
+        }
         super.onDestroy();
     }
 }

@@ -422,6 +422,7 @@ public class RemoteBrowserActivity extends AppCompatActivity implements FileList
             try {
                 SftpClient c = sftp();
                 for (SftpClient.Name n : c.list(dir)) {
+                    if (destroyed || gen != listGeneration) return;
                     if (n.filename.startsWith(".") && !showHidden) {
                         hidden++;
                         continue;
@@ -926,6 +927,17 @@ public class RemoteBrowserActivity extends AppCompatActivity implements FileList
         if (actionMode != null) actionMode.finish();
         File dir = new File(getCacheDir(), "remote-open/" + Long.toHexString(System.nanoTime()));
         File dest = new File(dir, e.name);
+        try {
+            String dirCanon = dir.getCanonicalPath();
+            String destCanon = dest.getCanonicalPath();
+            if (!destCanon.startsWith(dirCanon.endsWith("/") ? dirCanon : dirCanon + "/")) {
+                Toast.makeText(this, "Invalid filename", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } catch (IOException ex) {
+            Toast.makeText(this, "Invalid filename", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Progress p = new Progress("Opening " + e.name);
         submit(() -> {
             String error = null;

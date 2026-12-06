@@ -42,7 +42,7 @@ public class NativeBridge {
     );
     public static native String nativeFormatTerminal(long sessionPtr, int format);
     public static native void nativeClose(long sessionPtr);
-    public static native int nativeWaitChild(long sessionPtr);
+    public static native int nativeWaitChild(int childPid);
 
     // Mouse and selection support
     public static native void nativeSendMouseEvent(

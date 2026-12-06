@@ -144,18 +144,23 @@ public final class UmlEnv {
         pb.redirectInput(new File("/dev/null"));
         Process p = pb.start();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream in = p.getInputStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                if (out.size() < 1 << 20) out.write(buf, 0, n);
-            }
-        }
+        Thread reader = new Thread(() -> {
+            try (InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (out.size() < 1 << 20) out.write(buf, 0, n);
+                }
+            } catch (IOException ignored) {}
+        }, "uml-env-read");
+        reader.start();
         try {
             if (!p.waitFor(60, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
+                reader.join(1000);
                 throw new IOException("uml-env did not finish");
             }
+            reader.join(1000);
         } catch (InterruptedException e) {
             p.destroyForcibly();
             Thread.currentThread().interrupt();
@@ -203,11 +208,19 @@ public final class UmlEnv {
         File log = new File(dir(ctx), "console.log");
         if (!log.isFile()) return "";
         try (RandomAccessFile f = new RandomAccessFile(log, "r")) {
-            long start = Math.max(0, f.length() - maxBytes);
+            long len = f.length();
+            if (len <= 0) return "";
+            long start = Math.max(0, len - maxBytes);
+            int toRead = (int) (len - start);
             f.seek(start);
-            byte[] data = new byte[(int) (f.length() - start)];
-            f.readFully(data);
-            String text = new String(data, StandardCharsets.UTF_8);
+            byte[] data = new byte[toRead];
+            int off = 0;
+            while (off < toRead) {
+                int r = f.read(data, off, toRead - off);
+                if (r < 0) break;
+                off += r;
+            }
+            String text = new String(data, 0, off, StandardCharsets.UTF_8);
             if (start > 0) {
                 int nl = text.indexOf('\n');
                 if (nl >= 0) text = text.substring(nl + 1);

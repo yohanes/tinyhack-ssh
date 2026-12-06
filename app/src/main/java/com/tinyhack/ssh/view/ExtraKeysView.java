@@ -101,9 +101,21 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
         rebuildButtons();
     }
 
+    private final android.os.Handler delayHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    @Override
+    protected void onDetachedFromWindow() {
+        delayHandler.removeCallbacksAndMessages(null);
+        super.onDetachedFromWindow();
+    }
+
     private void rebuildButtons() {
         modeRow.removeAllViews();
         keysRow.removeAllViews();
+        escButton = null;
+        ctrlButton = null;
+        altButton = null;
+        shiftButton = null;
         modeScroll.setVisibility(imeVisible ? VISIBLE : GONE);
 
         if (!imeVisible) {
@@ -361,9 +373,11 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
     }
 
     private void sendVimCommand(String text) {
-        terminalView.sendRawBytes(new byte[]{0x1b});
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() ->
-                terminalView.sendRawBytes(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+        final com.tinyhack.ssh.session.TerminalSession target = terminalView.getSession();
+        if (target == null) return;
+        target.write(new byte[]{0x1b});
+        delayHandler.postDelayed(() ->
+                target.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
                 ESC_FOLLOWUP_DELAY_MS);
     }
 
@@ -399,11 +413,13 @@ public class ExtraKeysView extends LinearLayout implements TerminalView.Modifier
                 // window as one unknown sequence and drops them all
                 // (libbb/read_key.c). Real vim handles either order, but the
                 // delay is required for the bundled busybox vi.
-                terminalView.sendRawBytes(new byte[]{0x1b});
-                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                final com.tinyhack.ssh.session.TerminalSession target = terminalView.getSession();
+                if (target == null) return;
+                target.write(new byte[]{0x1b});
+                delayHandler.postDelayed(() -> {
                     byte[] data = new byte[text.length()];
                     for (int i = 0; i < text.length(); i++) data[i] = (byte) text.charAt(i);
-                    terminalView.sendRawBytes(data);
+                    target.write(data);
                 }, ESC_FOLLOWUP_DELAY_MS);
             } else {
                 terminalView.sendText(text);

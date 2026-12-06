@@ -35,6 +35,9 @@ import com.tinyhack.ssh.session.TerminalSession;
 import com.tinyhack.ssh.terminal.KeyCodes;
 import com.tinyhack.ssh.terminal.RenderFrame;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 public class TerminalView extends View implements TerminalSession.Listener {
     private static final String TAG = "TerminalView";
 
@@ -47,6 +50,8 @@ public class TerminalView extends View implements TerminalSession.Listener {
     private float fontBaseline = 16f;
 
     private static final int STYLE_HYPERLINK = 1 << 9;
+    private static final int STYLE_UNDERLINE = 1 << 2;
+    private static final Pattern VISIBLE_URL = Pattern.compile("(?i)(?:https?://|mailto:)[^\\s<>\"']+");
 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint bgPaint = new Paint();
@@ -113,11 +118,21 @@ public class TerminalView extends View implements TerminalSession.Listener {
     private final Runnable blinkRunnable = new Runnable() {
         @Override
         public void run() {
-            cursorBlinkState = !cursorBlinkState;
-            invalidate();
-            blinkHandler.postDelayed(this, 500);
+            if (session != null && session.isRunning()
+                    && renderFrame.cursorVisible && renderFrame.cursorBlinking) {
+                cursorBlinkState = !cursorBlinkState;
+                invalidate();
+                blinkHandler.postDelayed(this, 500);
+            } else {
+                cursorBlinkState = true;
+            }
         }
     };
+
+    private final Path curlyUnderlinePath = new Path();
+    private DashPathEffect dottedUnderlineEffect;
+    private DashPathEffect dashedUnderlineEffect;
+    private float underlineEffectDensity = -1f;
 
     private GestureDetector gestureDetector;
     private ScaleGestureDetector scaleGestureDetector;
@@ -563,11 +578,12 @@ public class TerminalView extends View implements TerminalSession.Listener {
     public void reloadPersistedFont() {
         String fam = getPersistedFontFamily();
         float size = getPersistedFontSize();
-        if (!fam.equals(currentFontFamily)) {
+        boolean familyChanged = !fam.equals(currentFontFamily);
+        boolean sizeChanged = Math.abs(size - fontSizeSp) > 0.1f;
+        if (familyChanged) {
             setFontFamily(fam);
-            return; // setFontFamily refreshes metrics/session size already
         }
-        if (Math.abs(size - fontSizeSp) > 0.1f) {
+        if (sizeChanged) {
             setFontSize(size);
         }
     }
@@ -592,6 +608,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
             this.session.setListener(null);
         }
         this.session = newSession;
+        lastAltScreenActive = false;
         sessionClosedDismissed = false;
         sessionClosedBtnReopenBounds.setEmpty();
         sessionClosedBtnCloseBounds.setEmpty();
@@ -877,7 +894,9 @@ public class TerminalView extends View implements TerminalSession.Listener {
         if (session == null) return false;
         int col = clampCol(x);
         int row = clampRow(y);
-        String url = session.getHyperlinkUri(col, row);
+        String osc8Url = session.getHyperlinkUri(col, row);
+        final String url = osc8Url == null || osc8Url.isEmpty()
+                ? findVisibleLink(col, row) : osc8Url;
         if (url == null || url.isEmpty()) return false;
 
         android.net.Uri uri = android.net.Uri.parse(url);
@@ -939,6 +958,40 @@ public class TerminalView extends View implements TerminalSession.Listener {
             Toast.makeText(getContext(), "Cannot show link confirmation", Toast.LENGTH_SHORT).show();
         }
         return true;
+    }
+
+    private String findVisibleLink(int col, int row) {
+        int cols = renderFrame.cols;
+        int rows = renderFrame.rows;
+        if (cols <= 0 || row < 0 || row >= rows || col < 0 || col >= cols
+                || renderFrame.chars == null || renderFrame.chars.length < cols * rows) return null;
+
+        String line = new String(renderFrame.chars, row * cols, cols);
+        Matcher urls = VISIBLE_URL.matcher(line);
+        while (urls.find()) {
+            int end = trimUrlEnd(line, urls.start(), urls.end());
+            if (col >= urls.start() && col < end) return line.substring(urls.start(), end);
+        }
+
+        // Some terminal programs underline a label but print its target on the
+        // next line instead of emitting OSC 8. Only associate the label when
+        // the next line contains exactly one parenthesized URL.
+        if (row + 1 >= rows || renderFrame.styleFlags == null
+                || renderFrame.styleFlags.length < cols * rows
+                || (renderFrame.styleFlags[row * cols + col] & STYLE_UNDERLINE) == 0) return null;
+        String nextLine = new String(renderFrame.chars, (row + 1) * cols, cols);
+        Matcher nextUrls = VISIBLE_URL.matcher(nextLine);
+        if (!nextUrls.find()) return null;
+        int start = nextUrls.start();
+        int end = trimUrlEnd(nextLine, start, nextUrls.end());
+        if (start == 0 || nextLine.charAt(start - 1) != '(' || end >= nextLine.length()
+                || nextLine.charAt(end) != ')' || nextUrls.find()) return null;
+        return nextLine.substring(start, end);
+    }
+
+    private static int trimUrlEnd(String line, int start, int end) {
+        while (end > start && ".,;:!?)".indexOf(line.charAt(end - 1)) >= 0) end--;
+        return end;
     }
 
     // ---- Selection handling ----
@@ -1666,33 +1719,47 @@ public class TerminalView extends View implements TerminalSession.Listener {
             float rowBottom = rowTop + cellHeight;
             float textY = rowTop + fontBaseline;
 
-            // First pass: Draw cell backgrounds where different from default
-            for (int c = 0; c < cols; c++) {
-                int idx = r * cols + c;
-                if (idx >= bgColors.length) break;
-
-                int bg = bgColors[idx];
-                int flags = styleFlags[idx];
-                boolean isSelected = (flags & (1 << 8)) != 0;
-                if (paneSelectionViewport != null) {
-                    int[] sel = paneSelectionViewport;
-                    int first = r == sel[1] ? sel[0] : selectionPaneLeft;
-                    int last = r == sel[3] ? sel[2] : selectionPaneRight;
-                    isSelected = r >= sel[1] && r <= sel[3] && c >= first && c <= last;
+            // First pass: Batch horizontal runs of cell backgrounds and selections
+            int bgRunStart = -1;
+            int bgRunColor = 0;
+            int selRunStart = -1;
+            for (int c = 0; c <= cols; c++) {
+                int bg = renderFrame.defaultBgColor;
+                boolean isSelected = false;
+                if (c < cols) {
+                    int idx = r * cols + c;
+                    if (idx < bgColors.length) {
+                        bg = bgColors[idx];
+                        int flags = styleFlags[idx];
+                        isSelected = (flags & (1 << 8)) != 0;
+                        if (paneSelectionViewport != null) {
+                            int[] sel = paneSelectionViewport;
+                            int first = r == sel[1] ? sel[0] : selectionPaneLeft;
+                            int last = r == sel[3] ? sel[2] : selectionPaneRight;
+                            isSelected = r >= sel[1] && r <= sel[3] && c >= first && c <= last;
+                        }
+                        if ((flags & (1 << 5)) != 0) {
+                            bg = fgColors[idx];
+                        }
+                    }
                 }
-                boolean isInverse = (flags & (1 << 5)) != 0;
-
-                if (isInverse) {
-                    bg = fgColors[idx];
+                boolean hasBg = c < cols && bg != renderFrame.defaultBgColor;
+                if (bgRunStart >= 0 && (!hasBg || bg != bgRunColor)) {
+                    bgPaint.setColor(bgRunColor);
+                    canvas.drawRect(bgRunStart * cellWidth, rowTop, c * cellWidth, rowBottom, bgPaint);
+                    bgRunStart = -1;
+                }
+                if (hasBg && bgRunStart < 0) {
+                    bgRunStart = c;
+                    bgRunColor = bg;
                 }
 
-                if (bg != renderFrame.defaultBgColor) {
-                    bgPaint.setColor(bg);
-                    canvas.drawRect(c * cellWidth, rowTop, (c + 1) * cellWidth, rowBottom, bgPaint);
+                if (selRunStart >= 0 && !isSelected) {
+                    canvas.drawRect(selRunStart * cellWidth, rowTop, c * cellWidth, rowBottom, selectionPaint);
+                    selRunStart = -1;
                 }
-
-                if (isSelected) {
-                    canvas.drawRect(c * cellWidth, rowTop, (c + 1) * cellWidth, rowBottom, selectionPaint);
+                if (isSelected && selRunStart < 0) {
+                    selRunStart = c;
                 }
             }
 
@@ -2027,6 +2094,12 @@ public class TerminalView extends View implements TerminalSession.Listener {
         underlinePaint.setStrokeJoin(Paint.Join.ROUND);
         underlinePaint.setPathEffect(null);
 
+        if (underlineEffectDensity != density) {
+            underlineEffectDensity = density;
+            dottedUnderlineEffect = new DashPathEffect(new float[]{1f * density, 2.5f * density}, 0);
+            dashedUnderlineEffect = new DashPathEffect(new float[]{6f * density, 3f * density}, 0);
+        }
+
         switch (style) {
             case 1: // SINGLE
                 canvas.drawLine(left, y, right, y, underlinePaint);
@@ -2037,28 +2110,27 @@ public class TerminalView extends View implements TerminalSession.Listener {
                 if (y2 < rowBottom - 1f) canvas.drawLine(left, y2, right, y2, underlinePaint);
                 break;
             case 4: // DOTTED
-                underlinePaint.setPathEffect(new DashPathEffect(new float[]{1f * density, 2.5f * density}, 0));
+                underlinePaint.setPathEffect(dottedUnderlineEffect);
                 canvas.drawLine(left, y, right, y, underlinePaint);
                 break;
             case 5: // DASHED
-                underlinePaint.setPathEffect(new DashPathEffect(new float[]{6f * density, 3f * density}, 0));
+                underlinePaint.setPathEffect(dashedUnderlineEffect);
                 canvas.drawLine(left, y, right, y, underlinePaint);
                 break;
             case 3: // CURLY (wavy)
                 underlinePaint.setStyle(Paint.Style.STROKE);
-                Path path = new Path();
+                curlyUnderlinePath.reset();
                 float waveLen = 8f * density;
                 float amp = 2f * density;
-                path.moveTo(left, y);
+                curlyUnderlinePath.moveTo(left, y);
                 for (float x = left; x < right; x += waveLen) {
                     float nextX = Math.min(x + waveLen, right);
                     float midX = x + waveLen * 0.5f;
                     boolean up = ((int) (x / waveLen) % 2) == 0;
                     float ctrlY = up ? y - amp : y + amp;
-                    // Use quad for single hump per half-wave, or two quads per wave
-                    path.quadTo(midX, ctrlY, nextX, y);
+                    curlyUnderlinePath.quadTo(midX, ctrlY, nextX, y);
                 }
-                canvas.drawPath(path, underlinePaint);
+                canvas.drawPath(curlyUnderlinePath, underlinePaint);
                 break;
             default: // NONE or unknown: single
                 canvas.drawLine(left, y, right, y, underlinePaint);
@@ -2179,6 +2251,23 @@ public class TerminalView extends View implements TerminalSession.Listener {
             return true;
         }
 
+        // Do not consume bare modifier keys, media keys, or unhandled volume keys
+        if (KeyEvent.isModifierKey(keyCode)) {
+            return super.onKeyDown(keyCode, event);
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+            case KeyEvent.KEYCODE_MEDIA_STOP:
+                return super.onKeyDown(keyCode, event);
+        }
+
         // Semantic prompt navigation: Ctrl+Shift+Up / Down
         if (event.isCtrlPressed() && event.isShiftPressed()) {
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
@@ -2201,8 +2290,11 @@ public class TerminalView extends View implements TerminalSession.Listener {
         if (event.isMetaPressed()) mods |= KeyCodes.MODS_SUPER;
 
         int ghosttyKey = KeyCodes.mapAndroidKeyCode(keyCode);
-        int unicodeChar = event.getUnicodeChar(event.getMetaState()
-                | (isShiftActive ? KeyEvent.META_SHIFT_ON : 0));
+        // Strip Ctrl/Alt/Meta when querying Android's keychar map so Ctrl+[ / Ctrl+\ / Ctrl+] / Ctrl+/ produce their base char
+        int unicodeMeta = (event.getMetaState()
+                & ~(KeyEvent.META_CTRL_MASK | KeyEvent.META_ALT_MASK | KeyEvent.META_META_MASK))
+                | (isShiftActive ? KeyEvent.META_SHIFT_ON : 0);
+        int unicodeChar = event.getUnicodeChar(unicodeMeta);
         String text = null;
         if (unicodeChar > 0 && unicodeChar < 0x10000 && !Character.isISOControl(unicodeChar)) {
             text = String.valueOf((char) unicodeChar);
@@ -2373,6 +2465,9 @@ public class TerminalView extends View implements TerminalSession.Listener {
     @Override
     public void onTitleChanged(String title) {
         postInvalidate();
+        if (titleChangedListener != null) {
+            titleChangedListener.onTitleChanged(title);
+        }
     }
 
     @Override
@@ -2410,6 +2505,17 @@ public class TerminalView extends View implements TerminalSession.Listener {
 
     public void setSessionClosedListener(SessionClosedListener listener) {
         this.sessionClosedListener = listener;
+    }
+
+    /** Notified when the attached session's OSC title changes. */
+    public interface TitleChangedListener {
+        void onTitleChanged(String title);
+    }
+
+    private TitleChangedListener titleChangedListener;
+
+    public void setTitleChangedListener(TitleChangedListener listener) {
+        this.titleChangedListener = listener;
     }
 
     /** Fired when the user taps "Close session" on the <session closed> overlay. */

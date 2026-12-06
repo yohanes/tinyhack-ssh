@@ -28,6 +28,8 @@ final class ProfileCrypto {
     private static final int IV_LEN = 12;
     private static final int TAG_BITS = 128;
 
+    private static SecretKey cachedKey;
+
     private ProfileCrypto() {}
 
     static boolean isEncrypted(String value) {
@@ -69,11 +71,13 @@ final class ProfileCrypto {
     }
 
     private static SecretKey getOrCreateKey() throws Exception {
+        if (cachedKey != null) return cachedKey;
         KeyStore keyStore = KeyStore.getInstance(KEYSTORE);
         keyStore.load(null);
         KeyStore.Entry entry = keyStore.getEntry(ALIAS, null);
         if (entry instanceof KeyStore.SecretKeyEntry) {
-            return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            cachedKey = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            return cachedKey;
         }
         KeyGenerator generator = KeyGenerator.getInstance(
                 KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
@@ -85,6 +89,7 @@ final class ProfileCrypto {
                 .setKeySize(256)
                 .setRandomizedEncryptionRequired(true)
                 .build());
-        return generator.generateKey();
+        cachedKey = generator.generateKey();
+        return cachedKey;
     }
 }

@@ -479,6 +479,13 @@ public class TerminalService extends Service {
                 if (host.isEmpty()) {
                     return createSessionInternal(null, null, null, null, profileId, sessionName);
                 }
+                if (!ConnectionProfile.isValidHost(host)) {
+                    return createErrorSession("Cannot connect: invalid host '" + host + "'", profileId, sessionName);
+                }
+                if (!user.isEmpty() && !ConnectionProfile.isValidUsername(user)) {
+                    return createErrorSession("Cannot connect: invalid username '" + user + "'", profileId, sessionName);
+                }
+                args.add("--");
                 args.add(user.isEmpty() ? host : user + "@" + host);
 
                 argv = args.toArray(new String[0]);
@@ -500,6 +507,7 @@ public class TerminalService extends Service {
             java.util.ArrayList<String> args = new java.util.ArrayList<>();
             args.add("ssh");
             args.addAll(target.options);
+            args.add("--");
             args.add(target.destination);
             argv = args.toArray(new String[0]);
             workDir = homeDir;
@@ -546,12 +554,16 @@ public class TerminalService extends Service {
                 cmd = null; // fallback to default bash
             }
             if (profile.getUmlEnvironment() != null && !profile.getUmlEnvironment().isEmpty()) {
+                String umlEnvName = profile.getUmlEnvironment();
+                if (!com.tinyhack.ssh.uml.UmlEnv.NAME.matcher(umlEnvName).matches()) {
+                    return createErrorSession("Cannot start: invalid Linux environment name '" + umlEnvName + "'", profileId, sessionName);
+                }
                 cmd = new File(getApplicationInfo().nativeLibraryDir, "libbash.so").getAbsolutePath();
                 argv = new String[]{"bash", new File(getFilesDir(), "usr/libexec/uml-env").getAbsolutePath(),
-                        "start", profile.getUmlEnvironment()};
+                        "start", umlEnvName};
                 if (profile.getUmlMemoryMb() > 0) {
                     argv = new String[]{"bash", new File(getFilesDir(), "usr/libexec/uml-env").getAbsolutePath(),
-                            "start", profile.getUmlEnvironment(), "--memory", profile.getUmlMemoryMb() + "M"};
+                            "start", umlEnvName, "--memory", profile.getUmlMemoryMb() + "M"};
                 }
                 workDir = homeDir;
             }
@@ -622,7 +634,8 @@ public class TerminalService extends Service {
                     t.error = cfHostError != null ? cfHostError : destinationError;
                     return t;
                 }
-                boolean hasProxy = sshArgsStr != null && sshArgsStr.contains("ProxyCommand");
+                boolean hasProxy = sshArgsStr != null
+                        && sshArgsStr.toLowerCase(java.util.Locale.ROOT).contains("proxycommand");
                 if (!hasProxy) {
                     String cfPath;
                     File cfNative = new File(getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
@@ -670,6 +683,10 @@ public class TerminalService extends Service {
             }
         }
         String user = profile.getUsername() != null ? profile.getUsername().trim() : "";
+        if (!user.isEmpty() && !ConnectionProfile.isValidUsername(user)) {
+            t.error = "profile '" + profile.getName() + "' has an invalid username '" + user + "'";
+            return t;
+        }
         if (!host.isEmpty()) t.destination = user.isEmpty() ? host : user + "@" + host;
         return t;
     }
@@ -687,7 +704,12 @@ public class TerminalService extends Service {
                 || profile.getKeyName() == null || profile.getKeyName().isEmpty()) {
             return null;
         }
-        File keyFile = new File(homeDir + "/.ssh/" + profile.getKeyName());
+        String keyName = profile.getKeyName();
+        if (!SshKeyManager.isSafeKeyName(keyName)) {
+            SafeLog.w(TAG, "Refusing unsafe SSH key name in profile: " + keyName);
+            return null;
+        }
+        File keyFile = new File(homeDir + "/.ssh/" + keyName);
         if (SshKeyManager.readAndroidSecurityKey(keyFile) != null) {
             // Security key: the private key lives in the agent (Android
             // Keystore), never in a file. Point ssh at the public key so it
@@ -702,9 +724,7 @@ public class TerminalService extends Service {
             }
             return keyFile.getAbsolutePath() + ".pub";
         }
-        if (keyFile.exists()) return keyFile.getAbsolutePath();
-        File alt = new File(profile.getKeyName());
-        return alt.exists() ? alt.getAbsolutePath() : null;
+        return keyFile.exists() ? keyFile.getAbsolutePath() : null;
     }
 
     private TerminalSession createErrorSession(String message, String profileId, String sessionName) {
@@ -900,30 +920,33 @@ public class TerminalService extends Service {
     }
 
     public synchronized void removeSession(TerminalSession session) {
-        if (session != null) {
-            boolean wasCurrent = sessions.indexOf(session) == currentSessionIndex;
-            // Remove from list immediately to update UI without blocking
-            if (kittyNotifications != null) kittyNotifications.onSessionClosed(session);
-            sessions.remove(session);
-            if (currentSessionIndex >= sessions.size()) {
-                currentSessionIndex = sessions.size() - 1;
-            }
-            if (sessions.isEmpty()) {
-                currentSessionIndex = -1;
-                try { stopForeground(true); } catch (Exception ignored) {}
-                // No sessions left; nothing to keep alive in background
-                stopSelf();
-            } else {
-                updateNotification();
-            }
-            notifySessionsChanged();
-            if (wasCurrent || sessions.isEmpty()) notifyCurrentChanged();
-            // Close native resources off the UI thread to avoid ANR (pthread_join can block)
-            final TerminalSession toClose = session;
-            new Thread(() -> {
-                try { toClose.close(); } catch (Exception ignored) {}
-            }, "TerminalClose-" + session.getId().substring(0,6)).start();
+        if (session == null) return;
+        int idx = sessions.indexOf(session);
+        if (idx < 0) return;
+        boolean wasCurrent = (idx == currentSessionIndex);
+        // Remove from list immediately to update UI without blocking
+        if (kittyNotifications != null) kittyNotifications.onSessionClosed(session);
+        sessions.remove(idx);
+        if (idx < currentSessionIndex) {
+            currentSessionIndex--;
+        } else if (currentSessionIndex >= sessions.size()) {
+            currentSessionIndex = sessions.size() - 1;
         }
+        if (sessions.isEmpty()) {
+            currentSessionIndex = -1;
+            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Exception ignored) {}
+            // No sessions left; nothing to keep alive in background
+            stopSelf();
+        } else {
+            updateNotification();
+        }
+        notifySessionsChanged();
+        if (wasCurrent || sessions.isEmpty()) notifyCurrentChanged();
+        // Close native resources off the UI thread to avoid ANR (pthread_join can block)
+        final TerminalSession toClose = session;
+        new Thread(() -> {
+            try { toClose.close(); } catch (Exception ignored) {}
+        }, "TerminalClose-" + session.getId().substring(0, 6)).start();
     }
 
     public synchronized boolean closeSessionById(String id) {
@@ -997,6 +1020,7 @@ public class TerminalService extends Service {
             for (TerminalSession session : toClose) {
                 try { session.close(); } catch (Exception ignored) {}
             }
+            closeRemoteConnections();
         }, "TerminalServiceShutdown").start();
     }
 }

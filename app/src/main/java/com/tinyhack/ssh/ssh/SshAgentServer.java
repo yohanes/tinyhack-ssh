@@ -470,8 +470,8 @@ public final class SshAgentServer {
         ACTIVE_PROMPTS.put(id, activity);
     }
 
-    static void unregisterPrompt(long id) {
-        ACTIVE_PROMPTS.remove(id);
+    static void unregisterPrompt(long id, BiometricAuthActivity activity) {
+        ACTIVE_PROMPTS.remove(id, activity);
     }
 
     private static void dismissPendingPrompt(long id) {
@@ -492,7 +492,7 @@ public final class SshAgentServer {
 
     private void signSecurityKeyOnce(StoredKey key, byte[] message, DataOutputStream out)
             throws Exception {
-        int counter = nextSecurityKeyCounter(key.keyStoreAlias);
+        int counter = peekNextSecurityKeyCounter(key.keyStoreAlias);
         byte flags = SK_USER_PRESENT;
         ByteArrayOutputStream signed = new ByteArrayOutputStream();
         signed.write(MessageDigest.getInstance("SHA-256").digest(
@@ -513,6 +513,7 @@ public final class SshAgentServer {
             signer.initSign(privateKey);
             signer.update(signed.toByteArray());
             byte[] ecdsaBlob = ecdsaDerToSsh(signer.sign());
+            commitSecurityKeyCounter(key.keyStoreAlias, counter);
 
             ByteArrayOutputStream signature = new ByteArrayOutputStream();
             DataOutputStream signatureOut = new DataOutputStream(signature);
@@ -533,12 +534,19 @@ public final class SshAgentServer {
         }
     }
 
-    private synchronized int nextSecurityKeyCounter(String alias) {
+    private synchronized int peekNextSecurityKeyCounter(String alias) {
         SharedPreferences prefs = appContext.getSharedPreferences(
                 SK_COUNTER_PREFS, Context.MODE_PRIVATE);
-        int next = prefs.getInt(alias, 0) + 1;
-        prefs.edit().putInt(alias, next).apply();
-        return next;
+        return prefs.getInt(alias, 0) + 1;
+    }
+
+    private synchronized void commitSecurityKeyCounter(String alias, int value) {
+        SharedPreferences prefs = appContext.getSharedPreferences(
+                SK_COUNTER_PREFS, Context.MODE_PRIVATE);
+        int current = prefs.getInt(alias, 0);
+        if (value > current) {
+            prefs.edit().putInt(alias, value).apply();
+        }
     }
 
     private static byte[] ecdsaDerToSsh(byte[] der) throws IOException {
@@ -556,11 +564,12 @@ public final class SshAgentServer {
     }
 
     private void sendIdentities(DataOutputStream out) throws IOException {
+        java.util.List<StoredKey> snapshot = new java.util.ArrayList<>(keys);
         ByteArrayOutputStream response = new ByteArrayOutputStream();
         DataOutputStream payload = new DataOutputStream(response);
         payload.writeByte(SSH_AGENT_IDENTITIES_ANSWER);
-        payload.writeInt(keys.size());
-        for (StoredKey key : keys) {
+        payload.writeInt(snapshot.size());
+        for (StoredKey key : snapshot) {
             writeString(payload, key.blob);
             writeString(payload, key.comment.getBytes(StandardCharsets.UTF_8));
         }

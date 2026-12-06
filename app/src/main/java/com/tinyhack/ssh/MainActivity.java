@@ -210,10 +210,15 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
                 }
             });
         }
-        com.tinyhack.ssh.debug.DebugHttpServer.debugTerminalView = terminalView;
-        com.tinyhack.ssh.debug.DebugHttpServer.fullscreenToggle =
-                () -> runOnUiThread(() -> setFullscreen(!fullscreenMode));
-        com.tinyhack.ssh.debug.DebugHttpServer.fullscreenState = () -> fullscreenMode;
+        if (BuildConfig.DEBUG) {
+            com.tinyhack.ssh.debug.DebugHttpServer.debugTerminalView = terminalView;
+            com.tinyhack.ssh.debug.DebugHttpServer.fullscreenToggle =
+                    () -> runOnUiThread(() -> setFullscreen(!fullscreenMode));
+            com.tinyhack.ssh.debug.DebugHttpServer.fullscreenState = () -> fullscreenMode;
+        }
+        if (terminalView != null) {
+            terminalView.setTitleChangedListener(this::onTitleChanged);
+        }
 
         // Actions from the 3-finger tap menu handled by the activity (fullscreen, drawer)
         if (terminalView != null) {
@@ -440,8 +445,7 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
 
         // Also handle three-finger menu? Already in view
 
-        com.tinyhack.ssh.util.BootstrapInstaller.installIfNeeded(this);
-
+        // BootstrapInstaller runs once in TerminalService.onCreate()
         Intent intent = new Intent(this, TerminalService.class);
         startService(intent);
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
@@ -815,9 +819,11 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
                 .setView(edit)
                 .setPositiveButton("Rename", (d,w)-> {
                     String newName = edit.getText().toString().trim();
-                    if (!newName.isEmpty()) {
+                    if (!newName.isEmpty() && terminalService != null) {
                         terminalService.renameSession(session, newName);
-                        updateTitle(newName);
+                        if (terminalView != null && session == terminalView.getSession()) {
+                            updateTitle(newName);
+                        }
                         refreshSessionsList();
                     }
                 })
@@ -831,12 +837,11 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
                 .setTitle("Close Session")
                 .setMessage("Close '" + session.getDisplayTitle() + "'?")
                 .setPositiveButton("Close", (d,w)-> {
-                    boolean wasCurrent = session == terminalView.getSession();
+                    if (terminalService == null) return;
+                    boolean wasCurrent = terminalView != null && session == terminalView.getSession();
                     terminalService.removeSession(session);
                     if (wasCurrent) {
                         setupSession();
-            terminalService.setTerminalUiState(terminalUiResumed, hasWindowFocus());
-            handleNotificationIntent();
                     }
                     refreshSessionsList();
                 })
@@ -1387,6 +1392,15 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (BuildConfig.DEBUG && com.tinyhack.ssh.debug.DebugHttpServer.debugTerminalView == terminalView) {
+            com.tinyhack.ssh.debug.DebugHttpServer.debugTerminalView = null;
+            com.tinyhack.ssh.debug.DebugHttpServer.fullscreenToggle = null;
+            com.tinyhack.ssh.debug.DebugHttpServer.fullscreenState = null;
+        }
+        if (terminalView != null) {
+            terminalView.setTitleChangedListener(null);
+            terminalView.attachSession(null);
+        }
         if (isBound) {
             if (terminalService != null) terminalService.removeSessionsListener(this);
             unbindService(serviceConnection);

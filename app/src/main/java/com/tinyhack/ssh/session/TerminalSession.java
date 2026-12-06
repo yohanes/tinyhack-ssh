@@ -25,9 +25,11 @@ public class TerminalSession implements SessionCallback {
 
     private final String id;
     private String title = "Terminal";
-    private long sessionPtr = 0;
+    private volatile long sessionPtr = 0;
+    private final int childPid;
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
+    private final AtomicBoolean dataNotifyPending = new AtomicBoolean(false);
 
     private int rows = 24;
     private int cols = 80;
@@ -92,8 +94,11 @@ public class TerminalSession implements SessionCallback {
         );
 
         if (this.sessionPtr != 0) {
+            this.childPid = NativeBridge.nativeGetChildPid(this.sessionPtr);
             this.isRunning.set(true);
             startWatcherThread();
+        } else {
+            this.childPid = -1;
         }
         // initial title fallback to sessionName if set
         if (sessionName != null && !sessionName.isEmpty()) {
@@ -102,17 +107,17 @@ public class TerminalSession implements SessionCallback {
     }
 
     private void startWatcherThread() {
+        final int pid = this.childPid;
+        if (pid <= 0) return;
         processWatcherThread = new Thread(() -> {
-            if (sessionPtr != 0) {
-                int status = NativeBridge.nativeWaitChild(sessionPtr);
-                int exitCode = 0;
-                if ((status & 0x7f) == 0) {
-                    exitCode = (status >> 8) & 0xff;
-                } else {
-                    exitCode = 128 + (status & 0x7f);
-                }
-                onSessionClosed(exitCode);
+            int status = NativeBridge.nativeWaitChild(pid);
+            int exitCode = 0;
+            if ((status & 0x7f) == 0) {
+                exitCode = (status >> 8) & 0xff;
+            } else {
+                exitCode = 128 + (status & 0x7f);
             }
+            onSessionClosed(exitCode);
         }, "Terminal-Watcher-" + id);
         processWatcherThread.setDaemon(true);
         processWatcherThread.start();
@@ -214,7 +219,7 @@ public class TerminalSession implements SessionCallback {
      * Terminal interaction state of the underlying terminal screen:
      * bit0 = alternate screen active, bit1 = mouse tracking enabled.
      */
-    public int getScreenState() {
+    public synchronized int getScreenState() {
         if (isClosed.get() || sessionPtr == 0) return 0;
         return NativeBridge.nativeGetScreenState(sessionPtr);
     }
@@ -458,10 +463,13 @@ public class TerminalSession implements SessionCallback {
 
     @Override
     public void onDataAvailable() {
-        mainHandler.post(() -> {
-            Listener l = listener;
-            if (l != null) l.onDataAvailable();
-        });
+        if (dataNotifyPending.compareAndSet(false, true)) {
+            mainHandler.post(() -> {
+                dataNotifyPending.set(false);
+                Listener l = listener;
+                if (l != null) l.onDataAvailable();
+            });
+        }
     }
 
     @Override

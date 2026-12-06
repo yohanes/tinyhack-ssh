@@ -31,7 +31,7 @@ public class SshAgentManager {
     private static final String PREFS = "ssh_agent_prefs";
     private static final String KEY_AUTOSTART = "agent_autostart";
     // Prefer Java server for reliability under untrusted_app SELinux
-    private SshAgentServer javaServer;
+    private volatile SshAgentServer javaServer;
     private static final String KEY_LOCKED = "agent_locked";
     private static final String KEY_SOCKET_PATH = "agent_socket_path";
 
@@ -41,7 +41,7 @@ public class SshAgentManager {
     private final SharedPreferences prefs;
     private String socketPath;
     private File socketFile;
-    private String actualSocketPath;
+    private volatile String actualSocketPath;
     private Process agentProcess;
     private final Object lock = new Object();
 
@@ -363,6 +363,28 @@ public class SshAgentManager {
         return isAgentRunning();
     }
 
+    private static ExecResult runWithTimeout(Process proc, long timeoutMs) throws InterruptedException {
+        try { proc.getOutputStream().close(); } catch (java.io.IOException ignored) {}
+        StringBuilder out = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    out.append(line).append("\n");
+                }
+            } catch (java.io.IOException ignored) {}
+        }, "ssh-add-read");
+        reader.start();
+        boolean finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!finished) {
+            proc.destroyForcibly();
+            reader.join(500);
+            return new ExecResult(124, out.toString());
+        }
+        reader.join(500);
+        return new ExecResult(proc.exitValue(), out.toString());
+    }
+
     // Execute ssh-add with given args, with SSH_AUTH_SOCK env
     private ExecResult execSshAdd(String[] args, long timeoutMs) throws Exception {
         String sshAddBin = getSshAddBin();
@@ -379,20 +401,7 @@ public class SshAgentManager {
         String oldPath = pb.environment().get("PATH");
         pb.environment().put("PATH", appContext.getFilesDir().getAbsolutePath() + "/usr/bin:" + (oldPath != null ? oldPath : "/system/bin"));
         pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                out.append(line).append("\n");
-            }
-        }
-        boolean finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-        int exit = finished ? proc.exitValue() : 124;
-        if (!finished) {
-            proc.destroyForcibly();
-        }
-        return new ExecResult(exit, out.toString());
+        return runWithTimeout(pb.start(), timeoutMs);
     }
 
     private ExecResult execSshAddWithPassphrase(String keyPath, String passphrase, long timeoutMs) throws Exception {
@@ -414,16 +423,7 @@ public class SshAgentManager {
             String oldPath = pb.environment().get("PATH");
             pb.environment().put("PATH", appContext.getFilesDir().getAbsolutePath() + "/usr/bin:" + (oldPath != null ? oldPath : "/system/bin"));
             pb.redirectErrorStream(true);
-            Process proc = pb.start();
-            StringBuilder out = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) out.append(line).append("\n");
-            }
-            boolean finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-            int exit = finished ? proc.exitValue() : 124;
-            if (!finished) proc.destroyForcibly();
-            return new ExecResult(exit, out.toString());
+            return runWithTimeout(pb.start(), timeoutMs);
         } finally {
             SshKeyManager.wipePassphraseFile(passFile);
         }

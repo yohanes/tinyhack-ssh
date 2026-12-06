@@ -96,6 +96,7 @@ public final class RemoteConnection implements AutoCloseable {
         cmd.add("-f");
         cmd.add("-N");
         cmd.addAll(target.options);
+        cmd.add("--");
         cmd.add(target.destination);
         return cmd;
     }
@@ -113,6 +114,7 @@ public final class RemoteConnection implements AutoCloseable {
         cmd.addAll(controlOptions("no"));
         cmd.add("-O");
         cmd.add(op);
+        cmd.add("--");
         cmd.add(target.destination);
         return cmd;
     }
@@ -125,6 +127,7 @@ public final class RemoteConnection implements AutoCloseable {
         cmd.add("BatchMode=yes");
         cmd.addAll(target.options);
         cmd.add("-s");
+        cmd.add("--");
         cmd.add(target.destination);
         cmd.add("sftp");
         return cmd;
@@ -306,17 +309,21 @@ public final class RemoteConnection implements AutoCloseable {
             pb.redirectOutput(log);
             Process p = pb.start();
             if (track != null) track.set(p);
-            if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+            try {
+                if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    p.destroy();
+                    if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly();
+                    return new Result(-1, "Timed out");
+                }
+                return new Result(p.exitValue(), readSmall(log));
+            } catch (InterruptedException e) {
                 p.destroy();
-                if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly();
-                return new Result(-1, "Timed out");
+                p.destroyForcibly();
+                Thread.currentThread().interrupt();
+                return new Result(-1, "Interrupted");
             }
-            return new Result(p.exitValue(), readSmall(log));
         } catch (IOException e) {
             return new Result(-1, e.getMessage() != null ? e.getMessage() : e.toString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return new Result(-1, "Interrupted");
         } finally {
             if (track != null) track.set(null);
             //noinspection ResultOfMethodCallIgnored
@@ -325,9 +332,20 @@ public final class RemoteConnection implements AutoCloseable {
     }
 
     private static String readSmall(File f) throws IOException {
-        byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
-        int n = Math.min(b.length, 4096);
-        return new String(b, b.length - n, n, StandardCharsets.UTF_8);
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            int n = (int) Math.min(len, 4096L);
+            if (n <= 0) return "";
+            raf.seek(len - n);
+            byte[] b = new byte[n];
+            int off = 0;
+            while (off < n) {
+                int r = raf.read(b, off, n - off);
+                if (r < 0) break;
+                off += r;
+            }
+            return new String(b, 0, off, StandardCharsets.UTF_8);
+        }
     }
 
     // ------------------------------------------------------- remote tree ops

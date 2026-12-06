@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -31,6 +33,118 @@
 static JavaVM* g_jvm = nullptr;
 static jclass g_desktopNotifyHelperCls = nullptr;
 
+struct CachedRenderFrameIds {
+    bool valid = false;
+    jfieldID ownerSessionPtr = nullptr;
+    jfieldID cols = nullptr;
+    jfieldID rows = nullptr;
+    jfieldID cursorX = nullptr;
+    jfieldID cursorY = nullptr;
+    jfieldID cursorStyle = nullptr;
+    jfieldID cursorVisible = nullptr;
+    jfieldID cursorBlinking = nullptr;
+    jfieldID defaultBgColor = nullptr;
+    jfieldID defaultFgColor = nullptr;
+    jfieldID cursorColor = nullptr;
+    jfieldID hasCursorColor = nullptr;
+    jfieldID isDirty = nullptr;
+    jfieldID altScreenActive = nullptr;
+    jfieldID kittyKeyboardFlags = nullptr;
+    jfieldID scrollTotal = nullptr;
+    jfieldID scrollOffset = nullptr;
+    jfieldID scrollLen = nullptr;
+    jfieldID palette = nullptr;
+    jfieldID kittyPlacementCount = nullptr;
+    jfieldID kittyBitmaps = nullptr;
+    jfieldID kittyArrays[10]{};
+};
+
+struct CachedCallbackIds {
+    bool valid = false;
+    jmethodID onDataAvailable = nullptr;
+    jmethodID onTitleChanged = nullptr;
+    jmethodID onBell = nullptr;
+    jmethodID onClipboardWrite = nullptr;
+    jmethodID onKittyNotification = nullptr;
+};
+
+static CachedRenderFrameIds g_rf;
+static CachedCallbackIds g_cb;
+
+static bool write_all(int fd, const void* data, size_t len) {
+    if (fd < 0 || !data || len == 0) return false;
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, ptr + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Convert standard UTF-8 (including 4-byte non-BMP emoji) to a Java String via
+// UTF-16 so ART never aborts on NewStringUTF's Modified UTF-8 requirement.
+static jstring utf8_to_jstring(JNIEnv* env, const char* data, size_t len) {
+    if (!env) return nullptr;
+    if (!data || len == 0) return env->NewString(nullptr, 0);
+    std::vector<jchar> u16;
+    u16.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = static_cast<uint8_t>(data[i]);
+        uint32_t cp = 0xFFFD;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            uint8_t c1 = static_cast<uint8_t>(data[i + 1]);
+            if ((c1 & 0xC0) == 0x80) {
+                cp = ((c & 0x1F) << 6) | (c1 & 0x3F);
+                if (cp < 0x80) cp = 0xFFFD;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            uint8_t c1 = static_cast<uint8_t>(data[i + 1]);
+            uint8_t c2 = static_cast<uint8_t>(data[i + 2]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                cp = ((c & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+                if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            uint8_t c1 = static_cast<uint8_t>(data[i + 1]);
+            uint8_t c2 = static_cast<uint8_t>(data[i + 2]);
+            uint8_t c3 = static_cast<uint8_t>(data[i + 3]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                cp = ((c & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+                if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            u16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000;
+            u16.push_back(static_cast<jchar>(0xD800 | (cp >> 10)));
+            u16.push_back(static_cast<jchar>(0xDC00 | (cp & 0x3FF)));
+        }
+    }
+    return env->NewString(u16.data(), static_cast<jsize>(u16.size()));
+}
+
 struct KittyBitmapCache {
     uint32_t image_id = 0;
     uint32_t width = 0;
@@ -41,6 +155,7 @@ struct KittyBitmapCache {
 
 struct NativeSession {
     int ptm_fd = -1;
+    int wake_fd = -1;
     pid_t child_pid = -1;
     pthread_t read_thread = 0;
     GhosttyTerminal terminal = nullptr;
@@ -84,16 +199,24 @@ static JNIEnv* get_jni_env() {
 static void* pty_read_loop(void* arg) {
     auto* session = static_cast<NativeSession*>(arg);
     uint8_t buffer[8192];
-    LOGI("pty_read_loop started for ptm_fd=%d", session->ptm_fd);
+    const int ptm_fd = session->ptm_fd;
+    const int wake_fd = session->wake_fd;
+    LOGI("pty_read_loop started for ptm_fd=%d", ptm_fd);
 
-    while (!session->is_closed.load() && session->ptm_fd >= 0) {
-        if (session->ptm_fd < 0 || session->is_closed.load()) break;
-        struct pollfd pfd;
-        pfd.fd = session->ptm_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int ret = poll(&pfd, 1, 200);
-        if (session->is_closed.load() || session->ptm_fd < 0) break;
+    while (!session->is_closed.load() && ptm_fd >= 0) {
+        struct pollfd pfds[2];
+        int nfds = 1;
+        pfds[0].fd = ptm_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (wake_fd >= 0) {
+            pfds[1].fd = wake_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int ret = poll(pfds, nfds, wake_fd >= 0 ? -1 : 200);
+        if (session->is_closed.load()) break;
         if (ret < 0) {
             if (errno == EINTR) continue;
             LOGI("pty_read_loop poll error errno=%d, exiting", errno);
@@ -102,15 +225,19 @@ static void* pty_read_loop(void* arg) {
         if (ret == 0) {
             continue;
         }
-        if (!(pfd.revents & POLLIN)) {
-            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-                LOGI("pty_read_loop poll hup/err (revents=%d), exiting", pfd.revents);
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            break;
+        }
+        if (!(pfds[0].revents & POLLIN)) {
+            if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                LOGI("pty_read_loop poll hup/err (revents=%d), exiting", pfds[0].revents);
                 break;
             }
             continue;
         }
-        ssize_t bytes_read = read(session->ptm_fd, buffer, sizeof(buffer));
+        ssize_t bytes_read = read(ptm_fd, buffer, sizeof(buffer));
         if (bytes_read <= 0) {
+            if (bytes_read < 0 && errno == EINTR) continue;
             LOGI("pty_read_loop read <= 0 (errno=%d), exiting", errno);
             break;
         }
@@ -123,14 +250,38 @@ static void* pty_read_loop(void* arg) {
             }
         }
 
-        JNIEnv* env = get_jni_env();
-        if (env && session->java_callback) {
-            jclass cls = env->GetObjectClass(session->java_callback);
-            jmethodID mid = env->GetMethodID(cls, "onDataAvailable", "()V");
-            if (mid) {
-                env->CallVoidMethod(session->java_callback, mid);
+        if (!session->is_closed.load()) {
+            JNIEnv* env = get_jni_env();
+            if (env && session->java_callback) {
+                jmethodID mid = g_cb.onDataAvailable;
+                jclass cls = nullptr;
+                if (!mid) {
+                    cls = env->GetObjectClass(session->java_callback);
+                    mid = cls ? env->GetMethodID(cls, "onDataAvailable", "()V") : nullptr;
+                }
+                if (mid) {
+                    env->CallVoidMethod(session->java_callback, mid);
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+                if (cls) env->DeleteLocalRef(cls);
             }
-            env->DeleteLocalRef(cls);
+        }
+    }
+
+    // W2 fix: release /dev/ptmx as soon as the child closes its slave end,
+    // even if the user keeps the exited session open to inspect/copy output.
+    {
+        std::lock_guard<std::mutex> lock(session->session_mutex);
+        if (session->ptm_fd >= 0) {
+            close(session->ptm_fd);
+            session->ptm_fd = -1;
+        }
+    }
+
+    if (g_jvm) {
+        JNIEnv* env = nullptr;
+        if (g_jvm->GetEnv((void**)&env, JNI_VERSION_1_6) == JNI_OK) {
+            g_jvm->DetachCurrentThread();
         }
     }
     return nullptr;
@@ -141,7 +292,7 @@ static void on_write_pty(GhosttyTerminal terminal, void* userdata, const uint8_t
     (void)terminal;
     auto* session = static_cast<NativeSession*>(userdata);
     if (!session || session->is_closed.load() || session->ptm_fd < 0 || !data || len == 0) return;
-    write(session->ptm_fd, data, len);
+    write_all(session->ptm_fd, data, len);
 }
 
 static void on_title_changed(GhosttyTerminal terminal, void* userdata) {
@@ -154,16 +305,20 @@ static void on_title_changed(GhosttyTerminal terminal, void* userdata) {
     title.ptr = nullptr;
     title.len = 0;
     ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_TITLE, &title);
-    std::string title_str(title.ptr ? (const char*)title.ptr : "", title.len);
 
-    jstring jtitle = env->NewStringUTF(title_str.c_str());
-    jclass cls = env->GetObjectClass(session->java_callback);
-    jmethodID mid = env->GetMethodID(cls, "onTitleChanged", "(Ljava/lang/String;)V");
-    if (mid) {
-        env->CallVoidMethod(session->java_callback, mid, jtitle);
+    jstring jtitle = utf8_to_jstring(env, title.ptr ? reinterpret_cast<const char*>(title.ptr) : "", title.len);
+    jmethodID mid = g_cb.onTitleChanged;
+    jclass cls = nullptr;
+    if (!mid) {
+        cls = env->GetObjectClass(session->java_callback);
+        mid = cls ? env->GetMethodID(cls, "onTitleChanged", "(Ljava/lang/String;)V") : nullptr;
     }
-    env->DeleteLocalRef(jtitle);
-    env->DeleteLocalRef(cls);
+    if (mid && jtitle) {
+        env->CallVoidMethod(session->java_callback, mid, jtitle);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (jtitle) env->DeleteLocalRef(jtitle);
+    if (cls) env->DeleteLocalRef(cls);
 }
 
 static void on_bell(GhosttyTerminal terminal, void* userdata) {
@@ -173,12 +328,17 @@ static void on_bell(GhosttyTerminal terminal, void* userdata) {
     JNIEnv* env = get_jni_env();
     if (!env) return;
 
-    jclass cls = env->GetObjectClass(session->java_callback);
-    jmethodID mid = env->GetMethodID(cls, "onBell", "()V");
+    jmethodID mid = g_cb.onBell;
+    jclass cls = nullptr;
+    if (!mid) {
+        cls = env->GetObjectClass(session->java_callback);
+        mid = cls ? env->GetMethodID(cls, "onBell", "()V") : nullptr;
+    }
     if (mid) {
         env->CallVoidMethod(session->java_callback, mid);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
-    env->DeleteLocalRef(cls);
+    if (cls) env->DeleteLocalRef(cls);
 }
 
 static void on_clipboard_write(GhosttyTerminal terminal, void* userdata, const GhosttyClipboardWrite* write_req) {
@@ -190,15 +350,19 @@ static void on_clipboard_write(GhosttyTerminal terminal, void* userdata, const G
         JNIEnv* env = get_jni_env();
         if (env) {
             const auto& content = write_req->contents[0];
-            std::string text((const char*)content.data.ptr, content.data.len);
-            jstring jtext = env->NewStringUTF(text.c_str());
-            jclass cls = env->GetObjectClass(session->java_callback);
-            jmethodID mid = env->GetMethodID(cls, "onClipboardWrite", "(Ljava/lang/String;)V");
-            if (mid) {
-                env->CallVoidMethod(session->java_callback, mid, jtext);
+            jstring jtext = utf8_to_jstring(env, reinterpret_cast<const char*>(content.data.ptr), content.data.len);
+            jmethodID mid = g_cb.onClipboardWrite;
+            jclass cls = nullptr;
+            if (!mid) {
+                cls = env->GetObjectClass(session->java_callback);
+                mid = cls ? env->GetMethodID(cls, "onClipboardWrite", "(Ljava/lang/String;)V") : nullptr;
             }
-            env->DeleteLocalRef(jtext);
-            env->DeleteLocalRef(cls);
+            if (mid && jtext) {
+                env->CallVoidMethod(session->java_callback, mid, jtext);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            if (jtext) env->DeleteLocalRef(jtext);
+            if (cls) env->DeleteLocalRef(cls);
         }
     }
 
@@ -239,8 +403,8 @@ static void on_desktop_notification(GhosttyTerminal terminal, void* userdata, co
         if (needDeleteHelper) env->DeleteLocalRef(helperCls);
         return;
     }
-    jstring jTitle = env->NewStringUTF(title.c_str());
-    jstring jBody = env->NewStringUTF(body.c_str());
+    jstring jTitle = utf8_to_jstring(env, title.data(), title.size());
+    jstring jBody = utf8_to_jstring(env, body.data(), body.size());
     env->CallStaticVoidMethod(helperCls, mid, jTitle, jBody);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
@@ -296,6 +460,40 @@ static int throw_exception(JNIEnv* env, const char* msg) {
     return -1;
 }
 
+static void destroy_session_resources(JNIEnv* env, NativeSession* session) {
+    if (!session) return;
+    if (session->ptm_fd >= 0) {
+        close(session->ptm_fd);
+        session->ptm_fd = -1;
+    }
+    if (session->wake_fd >= 0) {
+        close(session->wake_fd);
+        session->wake_fd = -1;
+    }
+    if (session->mouse_event) { ghostty_mouse_event_free(session->mouse_event); session->mouse_event = nullptr; }
+    if (session->mouse_encoder) { ghostty_mouse_encoder_free(session->mouse_encoder); session->mouse_encoder = nullptr; }
+    if (session->key_event) { ghostty_key_event_free(session->key_event); session->key_event = nullptr; }
+    if (session->key_encoder) { ghostty_key_encoder_free(session->key_encoder); session->key_encoder = nullptr; }
+    if (session->row_cells) { ghostty_render_state_row_cells_free(session->row_cells); session->row_cells = nullptr; }
+    if (session->row_it) { ghostty_render_state_row_iterator_free(session->row_it); session->row_it = nullptr; }
+    if (session->kitty_placement_it) {
+        ghostty_kitty_graphics_placement_iterator_free(session->kitty_placement_it);
+        session->kitty_placement_it = nullptr;
+    }
+    if (env) {
+        for (auto& cache : session->kitty_bitmap_cache) {
+            if (cache.bitmap) env->DeleteGlobalRef(cache.bitmap);
+        }
+    }
+    session->kitty_bitmap_cache.clear();
+    if (session->render_state) { ghostty_render_state_free(session->render_state); session->render_state = nullptr; }
+    if (session->terminal) { ghostty_terminal_free(session->terminal); session->terminal = nullptr; }
+    if (env && session->java_callback) {
+        env->DeleteGlobalRef(session->java_callback);
+        session->java_callback = nullptr;
+    }
+}
+
 extern "C" {
 
 JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
@@ -311,6 +509,71 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
         } else {
             env->ExceptionClear();
             LOGI("Failed to cache DesktopNotificationHelper class in JNI_OnLoad");
+        }
+
+        jclass rfCls = env->FindClass("com/tinyhack/ssh/terminal/RenderFrame");
+        if (rfCls) {
+            g_rf.ownerSessionPtr = env->GetFieldID(rfCls, "ownerSessionPtr", "J");
+            g_rf.cols = env->GetFieldID(rfCls, "cols", "I");
+            g_rf.rows = env->GetFieldID(rfCls, "rows", "I");
+            g_rf.cursorX = env->GetFieldID(rfCls, "cursorX", "I");
+            g_rf.cursorY = env->GetFieldID(rfCls, "cursorY", "I");
+            g_rf.cursorStyle = env->GetFieldID(rfCls, "cursorStyle", "I");
+            g_rf.cursorVisible = env->GetFieldID(rfCls, "cursorVisible", "Z");
+            g_rf.cursorBlinking = env->GetFieldID(rfCls, "cursorBlinking", "Z");
+            g_rf.defaultBgColor = env->GetFieldID(rfCls, "defaultBgColor", "I");
+            g_rf.defaultFgColor = env->GetFieldID(rfCls, "defaultFgColor", "I");
+            g_rf.cursorColor = env->GetFieldID(rfCls, "cursorColor", "I");
+            g_rf.hasCursorColor = env->GetFieldID(rfCls, "hasCursorColor", "Z");
+            g_rf.isDirty = env->GetFieldID(rfCls, "isDirty", "Z");
+            g_rf.altScreenActive = env->GetFieldID(rfCls, "altScreenActive", "Z");
+            g_rf.kittyKeyboardFlags = env->GetFieldID(rfCls, "kittyKeyboardFlags", "I");
+            g_rf.scrollTotal = env->GetFieldID(rfCls, "scrollTotal", "J");
+            g_rf.scrollOffset = env->GetFieldID(rfCls, "scrollOffset", "J");
+            g_rf.scrollLen = env->GetFieldID(rfCls, "scrollLen", "J");
+            g_rf.palette = env->GetFieldID(rfCls, "palette", "[I");
+            g_rf.kittyPlacementCount = env->GetFieldID(rfCls, "kittyPlacementCount", "I");
+            g_rf.kittyBitmaps = env->GetFieldID(rfCls, "kittyBitmaps", "[Landroid/graphics/Bitmap;");
+            const char* kittyNames[10] = {
+                "kittyImageIds", "kittyDstLeft", "kittyDstTop", "kittyDstWidth",
+                "kittyDstHeight", "kittySrcLeft", "kittySrcTop", "kittySrcWidth",
+                "kittySrcHeight", "kittyZ"
+            };
+            bool ok = g_rf.ownerSessionPtr && g_rf.cols && g_rf.rows && g_rf.cursorX && g_rf.cursorY &&
+                      g_rf.cursorStyle && g_rf.cursorVisible && g_rf.cursorBlinking && g_rf.defaultBgColor &&
+                      g_rf.defaultFgColor && g_rf.cursorColor && g_rf.hasCursorColor && g_rf.isDirty &&
+                      g_rf.altScreenActive && g_rf.kittyKeyboardFlags && g_rf.scrollTotal &&
+                      g_rf.scrollOffset && g_rf.scrollLen && g_rf.palette && g_rf.kittyPlacementCount &&
+                      g_rf.kittyBitmaps;
+            for (int i = 0; i < 10; i++) {
+                g_rf.kittyArrays[i] = env->GetFieldID(rfCls, kittyNames[i], "[I");
+                ok = ok && g_rf.kittyArrays[i];
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                ok = false;
+            }
+            g_rf.valid = ok;
+            env->DeleteLocalRef(rfCls);
+        } else {
+            env->ExceptionClear();
+        }
+
+        jclass cbCls = env->FindClass("com/tinyhack/ssh/terminal/SessionCallback");
+        if (cbCls) {
+            g_cb.onDataAvailable = env->GetMethodID(cbCls, "onDataAvailable", "()V");
+            g_cb.onTitleChanged = env->GetMethodID(cbCls, "onTitleChanged", "(Ljava/lang/String;)V");
+            g_cb.onBell = env->GetMethodID(cbCls, "onBell", "()V");
+            g_cb.onClipboardWrite = env->GetMethodID(cbCls, "onClipboardWrite", "(Ljava/lang/String;)V");
+            g_cb.onKittyNotification = env->GetMethodID(cbCls, "onKittyNotification", "([B[B)[B");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                g_cb.valid = true;
+            }
+            env->DeleteLocalRef(cbCls);
+        } else {
+            env->ExceptionClear();
         }
     }
     LOGI("Ghostty JNI loaded successfully");
@@ -346,6 +609,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeCreateSession(
     GhosttyResult res = ghostty_terminal_new(nullptr, &session->terminal, session->cols, session->rows);
     if (res != GHOSTTY_SUCCESS) {
         LOGE("Failed to create Ghostty terminal: %d", res);
+        destroy_session_resources(env, session);
         delete session;
         throw_exception(env, "Failed to create Ghostty terminal");
         return 0;
@@ -395,15 +659,18 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeCreateSession(
     session->ptm_fd = open("/dev/ptmx", O_RDWR | O_CLOEXEC | O_NOCTTY);
     if (session->ptm_fd < 0) {
         LOGE("Failed to open /dev/ptmx");
+        destroy_session_resources(env, session);
         delete session;
         throw_exception(env, "Cannot open /dev/ptmx");
         return 0;
     }
 
+    session->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
     char devname[64];
     if (grantpt(session->ptm_fd) || unlockpt(session->ptm_fd) || ptsname_r(session->ptm_fd, devname, sizeof(devname)) != 0) {
         LOGE("Failed to grantpt/unlockpt/ptsname_r");
-        close(session->ptm_fd);
+        destroy_session_resources(env, session);
         delete session;
         throw_exception(env, "Cannot setup pty permissions");
         return 0;
@@ -495,55 +762,55 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeCreateSession(
     pid_t pid = fork();
     if (pid < 0) {
         LOGE("fork() failed");
-        close(session->ptm_fd);
+        for (char* s : argv_list) free(s);
+        for (char* s : envp_list) free(s);
+        if (jcmd) env->ReleaseStringUTFChars(jcmd, cmd_str);
+        if (jcwd) env->ReleaseStringUTFChars(jcwd, cwd_str);
+        destroy_session_resources(env, session);
         delete session;
         throw_exception(env, "fork failed");
         return 0;
     } else if (pid == 0) {
-        // In Child Process
+        // In Child Process (strictly async-signal-safe calls only)
         sigset_t signals_to_unblock;
         sigfillset(&signals_to_unblock);
         sigprocmask(SIG_UNBLOCK, &signals_to_unblock, nullptr);
 
         close(session->ptm_fd);
+        if (session->wake_fd >= 0) close(session->wake_fd);
         setsid();
 
         int pts = open(devname, O_RDWR);
         if (pts < 0) {
-            exit(1);
+            _exit(127);
         }
 
         dup2(pts, 0);
         dup2(pts, 1);
         dup2(pts, 2);
+        if (pts > 2) close(pts);
 
-        // Close other open fds
-        DIR* self_dir = opendir("/proc/self/fd");
-        if (self_dir != nullptr) {
-            int self_dir_fd = dirfd(self_dir);
-            struct dirent* entry;
-            while ((entry = readdir(self_dir)) != nullptr) {
-                int fd = atoi(entry->d_name);
-                if (fd > 2 && fd != self_dir_fd) {
-                    close(fd);
-                }
+        // Close inherited fds above stderr using async-signal-safe syscall
+#ifdef __NR_close_range
+        if (syscall(__NR_close_range, 3U, ~0U, 0U) != 0)
+#endif
+        {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
+            for (int fd = 3; fd < static_cast<int>(max_fd); fd++) {
+                close(fd);
             }
-            closedir(self_dir);
         }
 
         if (cwd_str && chdir(cwd_str) != 0) {
-            chdir(home_dir.c_str());
+            if (chdir(home_dir.c_str()) != 0) { /* ignore */ }
         }
 
-        clearenv();
-        for (char* e : envp_list) {
-            if (e) putenv(e);
-        }
-
-        execve(cmd_str, argv_list.data(), environ);
+        execve(cmd_str, argv_list.data(), envp_list.data());
         // Fallback to /system/bin/sh if execve failed
-        execl("/system/bin/sh", "/system/bin/sh", nullptr);
-        exit(1);
+        const char* sh_argv[] = {"/system/bin/sh", nullptr};
+        execve("/system/bin/sh", const_cast<char* const*>(sh_argv), envp_list.data());
+        _exit(127);
     }
 
     // In Parent Process
@@ -556,7 +823,14 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeCreateSession(
     if (jcwd) env->ReleaseStringUTFChars(jcwd, cwd_str);
 
     // Start background reader thread in C++
-    pthread_create(&session->read_thread, nullptr, pty_read_loop, session);
+    if (pthread_create(&session->read_thread, nullptr, pty_read_loop, session) != 0) {
+        session->read_thread = 0;
+        kill(session->child_pid, SIGHUP);
+        destroy_session_resources(env, session);
+        delete session;
+        throw_exception(env, "Failed to start PTY reader thread");
+        return 0;
+    }
 
     LOGI("Spawned terminal process pid=%d ptm_fd=%d", session->child_pid, session->ptm_fd);
     return reinterpret_cast<jlong>(session);
@@ -637,13 +911,13 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeResize(
         memset(&sz, 0, sizeof(sz));
         sz.ws_row = session->rows;
         sz.ws_col = session->cols;
-        sz.ws_xpixel = session->cols * cell_width;
-        sz.ws_ypixel = session->rows * cell_height;
+        sz.ws_xpixel = session->cols * session->cell_width;
+        sz.ws_ypixel = session->rows * session->cell_height;
         ioctl(session->ptm_fd, TIOCSWINSZ, &sz);
     }
 
     if (session->terminal) {
-        ghostty_terminal_resize(session->terminal, session->cols, session->rows, cell_width, cell_height);
+        ghostty_terminal_resize(session->terminal, session->cols, session->rows, session->cell_width, session->cell_height);
     }
 }
 
@@ -697,7 +971,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeWriteKey(
     std::lock_guard<std::mutex> lock(session->session_mutex);
     if (ghosttyKey == GHOSTTY_KEY_BACKSPACE && mods == 0) {
         char del = 0x7f;
-        write(session->ptm_fd, &del, 1);
+        write_all(session->ptm_fd, &del, 1);
         if (utf8_text) env->ReleaseStringUTFChars(jtext, utf8_text);
         return;
     }
@@ -721,12 +995,11 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeWriteKey(
             else if (c == '/') code = 31;
         }
         if (code >= 0 || (alt && !ctrl)) {
-            if (alt) {
-                char esc = 0x1b;
-                write(session->ptm_fd, &esc, 1);
-            }
-            char out = (code >= 0) ? (char) code : c;
-            write(session->ptm_fd, &out, 1);
+            char seq[2];
+            size_t seq_len = 0;
+            if (alt) seq[seq_len++] = 0x1b;
+            seq[seq_len++] = (code >= 0) ? static_cast<char>(code) : c;
+            write_all(session->ptm_fd, seq, seq_len);
             if (utf8_text) env->ReleaseStringUTFChars(jtext, utf8_text);
             return;
         }
@@ -751,13 +1024,13 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeWriteKey(
         ghostty_key_event_set_utf8(session->key_event, GhosttyString{});
 
         if (res == GHOSTTY_SUCCESS && written > 0) {
-            write(session->ptm_fd, buf, written);
+            write_all(session->ptm_fd, buf, written);
         } else if (utf8_text && utf8_len > 0) {
             // Direct text fallback
-            write(session->ptm_fd, utf8_text, utf8_len);
+            write_all(session->ptm_fd, utf8_text, utf8_len);
         }
     } else if (utf8_text && utf8_len > 0) {
-        write(session->ptm_fd, utf8_text, utf8_len);
+        write_all(session->ptm_fd, utf8_text, utf8_len);
     }
 
     if (utf8_text) {
@@ -939,36 +1212,36 @@ static KittyBitmapCache* bitmap_cache_for(
 }
 
 static void update_kitty_graphics(JNIEnv* env, NativeSession* session, jobject jFrame) {
-    jclass frame_cls = env->GetObjectClass(jFrame);
-    jfieldID count_field = env->GetFieldID(frame_cls, "kittyPlacementCount", "I");
+    jclass frame_cls = g_rf.valid ? nullptr : env->GetObjectClass(jFrame);
+    jfieldID count_field = g_rf.valid ? g_rf.kittyPlacementCount : env->GetFieldID(frame_cls, "kittyPlacementCount", "I");
 
     GhosttyKittyGraphics graphics = nullptr;
     GhosttyResult terminal_graphics_result = ghostty_terminal_get(
         session->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics);
     if (terminal_graphics_result != GHOSTTY_SUCCESS || !graphics) {
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
     if (!session->kitty_placement_it &&
         ghostty_kitty_graphics_placement_iterator_new(
             nullptr, &session->kitty_placement_it) != GHOSTTY_SUCCESS) {
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
     GhosttyResult iterator_result = ghostty_kitty_graphics_get(
             graphics, GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
             &session->kitty_placement_it);
     if (iterator_result != GHOSTTY_SUCCESS) {
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
 
-    jobjectArray bitmaps = static_cast<jobjectArray>(env->GetObjectField(
-        jFrame, env->GetFieldID(frame_cls, "kittyBitmaps", "[Landroid/graphics/Bitmap;")));
+    jfieldID bitmaps_field = g_rf.valid ? g_rf.kittyBitmaps : env->GetFieldID(frame_cls, "kittyBitmaps", "[Landroid/graphics/Bitmap;");
+    jobjectArray bitmaps = static_cast<jobjectArray>(env->GetObjectField(jFrame, bitmaps_field));
     const jsize capacity = bitmaps ? env->GetArrayLength(bitmaps) : 0;
     if (capacity <= 0) {
         if (bitmaps) env->DeleteLocalRef(bitmaps);
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
 
@@ -1040,7 +1313,8 @@ static void update_kitty_graphics(JNIEnv* env, NativeSession* session, jobject j
             cache->generation = generation;
         }
 
-        placement_bitmaps[count] = cache->bitmap;
+        // Hold a local ref so later cache evictions in this loop cannot UAF it.
+        placement_bitmaps[count] = env->NewLocalRef(cache->bitmap);
         values[0][count] = static_cast<jint>(image_id);
         values[1][count] = render_info.viewport_col * static_cast<int32_t>(session->cell_width) +
                            static_cast<int32_t>(x_offset);
@@ -1056,9 +1330,19 @@ static void update_kitty_graphics(JNIEnv* env, NativeSession* session, jobject j
         count++;
     }
 
+    auto release_placement_refs = [&]() {
+        for (int i = 0; i < count; i++) {
+            if (placement_bitmaps[i]) {
+                env->DeleteLocalRef(placement_bitmaps[i]);
+                placement_bitmaps[i] = nullptr;
+            }
+        }
+    };
+
     if (incomplete_frame) {
+        release_placement_refs();
         env->DeleteLocalRef(bitmaps);
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
 
@@ -1069,21 +1353,23 @@ static void update_kitty_graphics(JNIEnv* env, NativeSession* session, jobject j
     jint previous_count = env->GetIntField(jFrame, count_field);
     if (count == 0 && previous_count > 0 &&
         monotonic_millis() - session->last_pty_activity_ms.load() < 1500) {
+        release_placement_refs();
         env->DeleteLocalRef(bitmaps);
-        env->DeleteLocalRef(frame_cls);
+        if (frame_cls) env->DeleteLocalRef(frame_cls);
         return;
     }
 
     for (int i = 0; i < count; i++) {
         env->SetObjectArrayElement(bitmaps, i, placement_bitmaps[i]);
     }
+    release_placement_refs();
     for (int i = count; i < capacity; i++) {
         env->SetObjectArrayElement(bitmaps, i, nullptr);
     }
 
     for (int i = 0; i < 10; i++) {
-        jintArray array = static_cast<jintArray>(env->GetObjectField(
-            jFrame, env->GetFieldID(frame_cls, names[i], "[I")));
+        jfieldID fid = g_rf.valid ? g_rf.kittyArrays[i] : env->GetFieldID(frame_cls, names[i], "[I");
+        jintArray array = static_cast<jintArray>(env->GetObjectField(jFrame, fid));
         if (array) {
             if (count > 0) env->SetIntArrayRegion(array, 0, count, values[i]);
             env->DeleteLocalRef(array);
@@ -1091,7 +1377,7 @@ static void update_kitty_graphics(JNIEnv* env, NativeSession* session, jobject j
     }
     env->SetIntField(jFrame, count_field, count);
     env->DeleteLocalRef(bitmaps);
-    env->DeleteLocalRef(frame_cls);
+    if (frame_cls) env->DeleteLocalRef(frame_cls);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1156,19 +1442,28 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeUpdateRender(
     int cursor_color = colors.cursor_has_value ? (0xFF000000 | (colors.cursor.r << 16) | (colors.cursor.g << 8) | colors.cursor.b) : default_fg;
 
     // Update fields in jFrame
-    jclass frameCls = env->GetObjectClass(jFrame);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "cols", "I"), cols);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "rows", "I"), rows);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "cursorX", "I"), cx);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "cursorY", "I"), cy);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "cursorStyle", "I"), static_cast<int>(cstyle));
-    env->SetBooleanField(jFrame, env->GetFieldID(frameCls, "cursorVisible", "Z"), cvisible);
-    env->SetBooleanField(jFrame, env->GetFieldID(frameCls, "cursorBlinking", "Z"), cblink);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "defaultBgColor", "I"), default_bg);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "defaultFgColor", "I"), default_fg);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "cursorColor", "I"), cursor_color);
-    env->SetBooleanField(jFrame, env->GetFieldID(frameCls, "hasCursorColor", "Z"), colors.cursor_has_value);
-    env->SetBooleanField(jFrame, env->GetFieldID(frameCls, "isDirty", "Z"), dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE);
+    jclass frameCls = g_rf.valid ? nullptr : env->GetObjectClass(jFrame);
+    auto rfField = [&](jfieldID cached, const char* name, const char* sig) -> jfieldID {
+        return g_rf.valid ? cached : env->GetFieldID(frameCls, name, sig);
+    };
+
+    const jlong prevOwner = env->GetLongField(jFrame, rfField(g_rf.ownerSessionPtr, "ownerSessionPtr", "J"));
+    const jint prevCols = env->GetIntField(jFrame, rfField(g_rf.cols, "cols", "I"));
+    const jint prevRows = env->GetIntField(jFrame, rfField(g_rf.rows, "rows", "I"));
+    const bool sameFrame = (prevOwner == sessionPtr && prevCols == static_cast<jint>(cols) && prevRows == static_cast<jint>(rows));
+
+    env->SetIntField(jFrame, rfField(g_rf.cols, "cols", "I"), cols);
+    env->SetIntField(jFrame, rfField(g_rf.rows, "rows", "I"), rows);
+    env->SetIntField(jFrame, rfField(g_rf.cursorX, "cursorX", "I"), cx);
+    env->SetIntField(jFrame, rfField(g_rf.cursorY, "cursorY", "I"), cy);
+    env->SetIntField(jFrame, rfField(g_rf.cursorStyle, "cursorStyle", "I"), static_cast<int>(cstyle));
+    env->SetBooleanField(jFrame, rfField(g_rf.cursorVisible, "cursorVisible", "Z"), cvisible);
+    env->SetBooleanField(jFrame, rfField(g_rf.cursorBlinking, "cursorBlinking", "Z"), cblink);
+    env->SetIntField(jFrame, rfField(g_rf.defaultBgColor, "defaultBgColor", "I"), default_bg);
+    env->SetIntField(jFrame, rfField(g_rf.defaultFgColor, "defaultFgColor", "I"), default_fg);
+    env->SetIntField(jFrame, rfField(g_rf.cursorColor, "cursorColor", "I"), cursor_color);
+    env->SetBooleanField(jFrame, rfField(g_rf.hasCursorColor, "hasCursorColor", "Z"), colors.cursor_has_value);
+    env->SetBooleanField(jFrame, rfField(g_rf.isDirty, "isDirty", "Z"), dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE);
 
     // Expose terminal interaction state so Java can react to alt-screen exits
     // (the kitty keyboard spec requires resetting keyboard flags then; some
@@ -1177,33 +1472,46 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeUpdateRender(
     ghostty_terminal_get(session->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &scr);
     uint8_t kitty_flags = 0;
     ghostty_terminal_get(session->terminal, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &kitty_flags);
-    env->SetBooleanField(jFrame, env->GetFieldID(frameCls, "altScreenActive", "Z"),
+    env->SetBooleanField(jFrame, rfField(g_rf.altScreenActive, "altScreenActive", "Z"),
                          scr == GHOSTTY_TERMINAL_SCREEN_ALTERNATE);
-    env->SetIntField(jFrame, env->GetFieldID(frameCls, "kittyKeyboardFlags", "I"), kitty_flags);
+    env->SetIntField(jFrame, rfField(g_rf.kittyKeyboardFlags, "kittyKeyboardFlags", "I"), kitty_flags);
 
     // Viewport scrollbar state: lets the Java side detect viewport movement
     // (pin the view while a text selection is active) and position handles.
     GhosttyTerminalScrollbar scrollbar = {};
     ghostty_terminal_get(session->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &scrollbar);
-    env->SetLongField(jFrame, env->GetFieldID(frameCls, "scrollTotal", "J"), (jlong)scrollbar.total);
-    env->SetLongField(jFrame, env->GetFieldID(frameCls, "scrollOffset", "J"), (jlong)scrollbar.offset);
-    env->SetLongField(jFrame, env->GetFieldID(frameCls, "scrollLen", "J"), (jlong)scrollbar.len);
+    env->SetLongField(jFrame, rfField(g_rf.scrollTotal, "scrollTotal", "J"), (jlong)scrollbar.total);
+    env->SetLongField(jFrame, rfField(g_rf.scrollOffset, "scrollOffset", "J"), (jlong)scrollbar.offset);
+    env->SetLongField(jFrame, rfField(g_rf.scrollLen, "scrollLen", "J"), (jlong)scrollbar.len);
 
-    // Populate palette array
-    jfieldID palField = env->GetFieldID(frameCls, "palette", "[I");
-    jintArray jPal = (jintArray)env->GetObjectField(jFrame, palField);
-    if (jPal) {
-        jint palBuf[256];
-        for (int i = 0; i < 256; i++) {
-            palBuf[i] = 0xFF000000 | (colors.palette[i].r << 16) | (colors.palette[i].g << 8) | colors.palette[i].b;
+    // Populate palette array only when dirty or first frame
+    if (!sameFrame || dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+        jintArray jPal = (jintArray)env->GetObjectField(jFrame, rfField(g_rf.palette, "palette", "[I"));
+        if (jPal) {
+            jint palBuf[256];
+            for (int i = 0; i < 256; i++) {
+                palBuf[i] = 0xFF000000 | (colors.palette[i].r << 16) | (colors.palette[i].g << 8) | colors.palette[i].b;
+            }
+            env->SetIntArrayRegion(jPal, 0, 256, palBuf);
+            env->DeleteLocalRef(jPal);
         }
-        env->SetIntArrayRegion(jPal, 0, 256, palBuf);
-        env->DeleteLocalRef(jPal);
     }
-    env->DeleteLocalRef(frameCls);
 
-    // Populate cell arrays
-    if (jChars && jFg && jBg && jStyle && jDirty) {
+    // Populate cell arrays (skip entirely if frame is clean and already owned by this session)
+    const bool needCellCopy = !sameFrame || dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+    const jsize neededCells = static_cast<jsize>(rows) * static_cast<jsize>(cols);
+    const jsize neededRows = static_cast<jsize>(rows);
+    if (needCellCopy && jChars && jFg && jBg && jStyle && jDirty &&
+        env->GetArrayLength(jChars) >= neededCells &&
+        env->GetArrayLength(jFg) >= neededCells &&
+        env->GetArrayLength(jBg) >= neededCells &&
+        env->GetArrayLength(jStyle) >= neededCells &&
+        env->GetArrayLength(jDirty) >= neededRows &&
+        (!jUnderlineStyle || env->GetArrayLength(jUnderlineStyle) >= neededCells) &&
+        (!jUnderlineColor || env->GetArrayLength(jUnderlineColor) >= neededCells) &&
+        (!jCellSemantic || env->GetArrayLength(jCellSemantic) >= neededCells) &&
+        (!jRowSemantic || env->GetArrayLength(jRowSemantic) >= neededRows)) {
+        const bool partialSkipAllowed = sameFrame && dirty_state == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
         jchar* charsPtr = (jchar*)env->GetPrimitiveArrayCritical(jChars, nullptr);
         jint* fgPtr = (jint*)env->GetPrimitiveArrayCritical(jFg, nullptr);
         jint* bgPtr = (jint*)env->GetPrimitiveArrayCritical(jBg, nullptr);
@@ -1222,6 +1530,10 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeUpdateRender(
                 bool row_dirty = true;
                 ghostty_render_state_row_get(session->row_it, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &row_dirty);
                 dirtyPtr[r] = row_dirty ? JNI_TRUE : JNI_FALSE;
+                if (partialSkipAllowed && !row_dirty) {
+                    r++;
+                    continue;
+                }
                 if (rowSemPtr) {
                     GhosttyRow rawRow = 0;
                     GhosttyRowSemanticPrompt rowPrompt = GHOSTTY_ROW_SEMANTIC_NONE;
@@ -1362,7 +1674,10 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeUpdateRender(
         if (bgPtr) env->ReleasePrimitiveArrayCritical(jBg, bgPtr, 0);
         if (fgPtr) env->ReleasePrimitiveArrayCritical(jFg, fgPtr, 0);
         if (charsPtr) env->ReleasePrimitiveArrayCritical(jChars, charsPtr, 0);
+
+        env->SetLongField(jFrame, rfField(g_rf.ownerSessionPtr, "ownerSessionPtr", "J"), sessionPtr);
     }
+    if (frameCls) env->DeleteLocalRef(frameCls);
 
     // Kitty graphics are terminal state rather than text cells, so export
     // their bitmaps and placement geometry separately for the Canvas renderer.
@@ -1381,46 +1696,31 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeClose(
     auto* session = reinterpret_cast<NativeSession*>(sessionPtr);
     if (!session) return;
 
+    pthread_t thread_to_join = 0;
     {
         std::lock_guard<std::mutex> lock(session->session_mutex);
-        if (session->is_closed.load()) return;
-        session->is_closed.store(true);
+        if (session->is_closed.exchange(true)) return;
 
-        if (session->ptm_fd >= 0) {
-            close(session->ptm_fd);
-            session->ptm_fd = -1;
+        if (session->wake_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t ignored = write(session->wake_fd, &one, sizeof(one));
+            (void)ignored;
         }
-
         if (session->child_pid > 0) {
             kill(session->child_pid, SIGHUP);
         }
+        thread_to_join = session->read_thread;
+        session->read_thread = 0;
+    }
 
-        if (session->read_thread) {
-            pthread_join(session->read_thread, nullptr);
-            session->read_thread = 0;
-        }
+    // Join reader thread OUTSIDE session_mutex to prevent AB-BA deadlock.
+    if (thread_to_join) {
+        pthread_join(thread_to_join, nullptr);
+    }
 
-        if (session->mouse_event) ghostty_mouse_event_free(session->mouse_event);
-        if (session->mouse_encoder) ghostty_mouse_encoder_free(session->mouse_encoder);
-        if (session->key_event) ghostty_key_event_free(session->key_event);
-        if (session->key_encoder) ghostty_key_encoder_free(session->key_encoder);
-        if (session->row_cells) ghostty_render_state_row_cells_free(session->row_cells);
-        if (session->row_it) ghostty_render_state_row_iterator_free(session->row_it);
-        if (session->kitty_placement_it) {
-            ghostty_kitty_graphics_placement_iterator_free(session->kitty_placement_it);
-            session->kitty_placement_it = nullptr;
-        }
-        for (auto& cache : session->kitty_bitmap_cache) {
-            if (cache.bitmap) env->DeleteGlobalRef(cache.bitmap);
-        }
-        session->kitty_bitmap_cache.clear();
-        if (session->render_state) ghostty_render_state_free(session->render_state);
-        if (session->terminal) ghostty_terminal_free(session->terminal);
-
-        if (session->java_callback) {
-            env->DeleteGlobalRef(session->java_callback);
-            session->java_callback = nullptr;
-        }
+    {
+        std::lock_guard<std::mutex> lock(session->session_mutex);
+        destroy_session_resources(env, session);
     }
 
     delete session;
@@ -1429,14 +1729,16 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeClose(
 
 JNIEXPORT jint JNICALL
 Java_com_tinyhack_ssh_terminal_NativeBridge_nativeWaitChild(
-    JNIEnv* env, jclass clazz, jlong sessionPtr)
+    JNIEnv* env, jclass clazz, jint childPid)
 {
     (void)env; (void)clazz;
-    auto* session = reinterpret_cast<NativeSession*>(sessionPtr);
-    if (!session || session->child_pid <= 0) return -1;
+    if (childPid <= 0) return -1;
 
     int status = 0;
-    waitpid(session->child_pid, &status, 0);
+    while (waitpid(static_cast<pid_t>(childPid), &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+    }
     return status;
 }
 
@@ -1486,7 +1788,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeFormatTerminal(
     std::string text;
     format_terminal_text(session->terminal, static_cast<GhosttyFormatterFormat>(format),
                          false, true, nullptr, text);
-    return env->NewStringUTF(text.c_str());
+    return utf8_to_jstring(env, text.data(), text.size());
 }
 
 JNIEXPORT void JNICALL
@@ -1756,24 +2058,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeGetSelectionText(
         text.empty()) {
         return env->NewStringUTF("");
     }
-    const size_t out_len = text.size();
-    // Use NewStringUTF expects modified UTF-8; but we have raw utf8. For simplicity use byte array -> string
-    // Create jstring via NewStringUTF; text should be valid utf8 ascii
-    jstring jstr = env->NewStringUTF(text.c_str());
-    if (!jstr) {
-        // Fallback via bytes
-        jbyteArray arr = env->NewByteArray(out_len);
-        env->SetByteArrayRegion(arr, 0, out_len, reinterpret_cast<jbyte*>(text.data()));
-        // Convert via String constructor UTF-8
-        jclass strCls = env->FindClass("java/lang/String");
-        jmethodID ctor = env->GetMethodID(strCls, "<init>", "([BLjava/lang/String;)V");
-        jstring charset = env->NewStringUTF("UTF-8");
-        jstr = (jstring)env->NewObject(strCls, ctor, arr, charset);
-        env->DeleteLocalRef(arr);
-        env->DeleteLocalRef(charset);
-        env->DeleteLocalRef(strCls);
-    }
-    return jstr;
+    return utf8_to_jstring(env, text.data(), text.size());
 }
 
 // A TUI can put independent panes on one terminal grid. A linear selection
@@ -1875,7 +2160,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeGetHyperlinkUri(
     std::string url(reinterpret_cast<char*>(buf.data()), actual_len);
     // Basic sanity: must look like a URI
     if (url.empty()) return nullptr;
-    return env->NewStringUTF(url.c_str());
+    return utf8_to_jstring(env, url.data(), url.size());
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2150,7 +2435,7 @@ Java_com_tinyhack_ssh_terminal_NativeBridge_nativeGetLastCommandOutput(
                                  true, true, &sel, result);
         }
     }
-    return env->NewStringUTF(result.c_str());
+    return utf8_to_jstring(env, result.data(), result.size());
 }
 
 JNIEXPORT jintArray JNICALL

@@ -33,6 +33,7 @@ public final class RemoteTransfer {
         } else {
             addScp(cmd, t);
         }
+        cmd.add("--");
         cmd.addAll(localPaths);
         cmd.add(dest);
         return cmd;
@@ -53,6 +54,7 @@ public final class RemoteTransfer {
         } else {
             addScp(cmd, t);
         }
+        cmd.add("--");
         for (String p : remotePaths) cmd.add(remoteSpec(t.destination, p));
         cmd.add(localDir.endsWith("/") ? localDir : localDir + "/");
         return cmd;
@@ -64,6 +66,7 @@ public final class RemoteTransfer {
         cmd.add(t.sshPath);
         cmd.addAll(t.options);
         cmd.add("-t");
+        cmd.add("--");
         cmd.add(t.destination);
         // ssh joins the remote command with spaces and runs it with the
         // user's shell, so the folder is quoted for a POSIX shell.
@@ -83,6 +86,7 @@ public final class RemoteTransfer {
         cmd.add("-S");
         cmd.add(t.sshPath);
         cmd.addAll(t.options);
+        cmd.add("--");
         String dir = remoteDir == null ? "" : remoteDir.trim();
         cmd.add(dir.isEmpty() ? t.destination : remoteSpec(t.destination, dir));
         return cmd;
@@ -98,10 +102,11 @@ public final class RemoteTransfer {
 
     private static void addRsync(List<String> cmd, SshTarget t) {
         cmd.add("rsync");
-        // Recursive, keep mtimes, resumable partial files, live progress.
+        // Recursive, keep mtimes, resumable partial files, live progress,
+        // and --protect-args (-s) so remote paths are not split/interpreted by the remote shell.
         // Permissions/owners are not copied: shared-storage files have
         // synthetic modes that would be meaningless on the server.
-        cmd.add("-rthP");
+        cmd.add("-rthPs");
         cmd.add("-e");
         cmd.add(rsyncRemoteShell(t.sshPath, t.options));
     }
@@ -121,7 +126,7 @@ public final class RemoteTransfer {
         boolean plain = !s.isEmpty();
         for (int i = 0; i < s.length() && plain; i++) {
             char c = s.charAt(i);
-            if (c == ' ' || c == '\t' || c == '\'' || c == '"') plain = false;
+            if (Character.isWhitespace(c) || c == '\'' || c == '"') plain = false;
         }
         if (plain) return s;
         return "\"" + s.replace("\"", "\"\"") + "\"";

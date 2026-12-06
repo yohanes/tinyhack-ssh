@@ -31,33 +31,33 @@ public class RemoteTransferTest {
 
         SshTarget t = target("me@host", "-i", "/k", "-o", "Port=2222");
         eq(RemoteTransfer.upload(RemoteTransfer.Method.SCP, t, List.of("/s/a b.txt", "/s/dir"), "uploads"),
-                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222",
+                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "--",
                         "/s/a b.txt", "/s/dir", "me@host:uploads/"),
                 "scp upload");
         eq(RemoteTransfer.upload(RemoteTransfer.Method.SCP, t, List.of("/s/x"), "  "),
-                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "/s/x", "me@host:"),
+                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "--", "/s/x", "me@host:"),
                 "scp upload to home");
         eq(RemoteTransfer.download(RemoteTransfer.Method.SCP, t, "my folder", "/storage/emulated/0/Download"),
-                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222",
+                List.of("scp", "-r", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "--",
                         "me@host:my folder", "/storage/emulated/0/Download/"),
                 "scp download");
         eq(RemoteTransfer.sftp(t, ""),
-                List.of("sftp", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "me@host"),
+                List.of("sftp", "-S", "/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "--", "me@host"),
                 "sftp home");
 
         // rsync -e is re-split by rsync itself: quote words with spaces/quotes.
         SshTarget cf = target("fe80::1", "-o", "ProxyCommand='/lib/libcloudflared.so' access ssh --hostname 'a.example'",
                 "-i", "/home/key \"x\"");
         List<String> rs = RemoteTransfer.upload(RemoteTransfer.Method.RSYNC, cf, List.of("/s/f"), "/srv/in/");
-        eq(rs, List.of("rsync", "-rthP", "-e",
+        eq(rs, List.of("rsync", "-rthPs", "-e",
                 "/app/lib/libssh.so -o \"ProxyCommand='/lib/libcloudflared.so' access ssh --hostname 'a.example'\" -i \"/home/key \"\"x\"\"\"",
-                "/s/f", "[fe80::1]:/srv/in/"), "rsync upload with IPv6 + ProxyCommand");
+                "--", "/s/f", "[fe80::1]:/srv/in/"), "rsync upload with IPv6 + ProxyCommand");
 
         eq(RemoteTransfer.download(RemoteTransfer.Method.RSYNC, target("h"), List.of("/a b", "/c"), "/dl"),
-                List.of("rsync", "-rthP", "-e", "/app/lib/libssh.so", "h:/a b", "h:/c", "/dl/"),
+                List.of("rsync", "-rthPs", "-e", "/app/lib/libssh.so", "--", "h:/a b", "h:/c", "/dl/"),
                 "rsync multi download");
         eq(RemoteTransfer.shellAt(t, "/srv/it's here"),
-                List.of("/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "-t", "me@host",
+                List.of("/app/lib/libssh.so", "-i", "/k", "-o", "Port=2222", "-t", "--", "me@host",
                         "cd '/srv/it'\\''s here' && exec \"${SHELL:-/bin/sh}\" -l"),
                 "remote shell in folder");
 

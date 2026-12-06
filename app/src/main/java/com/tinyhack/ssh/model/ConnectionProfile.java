@@ -128,12 +128,21 @@ public class ConnectionProfile {
     public void setHost(String host) { this.host = host; }
 
     public static boolean isValidHost(String host) {
-        if (host == null || host.isEmpty()) return false;
+        if (host == null || host.isEmpty() || host.startsWith("-")) return false;
         for (int i = 0; i < host.length(); i++) {
             char c = host.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
                     || c == '.' || c == '-' || c == '_' || c == ':';
             if (!ok) return false;
+        }
+        return true;
+    }
+
+    public static boolean isValidUsername(String username) {
+        if (username == null || username.isEmpty() || username.startsWith("-")) return false;
+        for (int i = 0; i < username.length(); i++) {
+            char c = username.charAt(i);
+            if (c <= 0x20 || c == 0x7F || c == '@' || Character.isWhitespace(c)) return false;
         }
         return true;
     }
@@ -254,9 +263,12 @@ public class ConnectionProfile {
         o.put("authType", authType.name());
         o.put("keyName", keyName != null ? keyName : "");
         // Never serialize the password in plaintext; store AES-GCM ciphertext.
-        // Accepting a plaintext "password" field on input (fromJson) is for
-        // import/compat only and gets migrated to ciphertext on the next save.
+        // Fail closed by throwing if encryption of a non-empty secret fails,
+        // so ProfileManager.saveProfiles() aborts rather than wiping secrets.
         String enc = ProfileCrypto.encrypt(password);
+        if (password != null && !password.isEmpty() && enc == null) {
+            throw new JSONException("Failed to encrypt profile password");
+        }
         o.put("passwordEnc", enc != null ? enc : "");
         o.put("sshArgs", sshArgs != null ? sshArgs : "");
         o.put("agentForwardingEnabled", agentForwardingEnabled);
@@ -267,6 +279,9 @@ public class ConnectionProfile {
         o.put("cloudflaredHostname", cloudflaredHostname != null ? cloudflaredHostname : "");
         o.put("cloudflaredServiceTokenId", cloudflaredServiceTokenId != null ? cloudflaredServiceTokenId : "");
         String encCf = ProfileCrypto.encrypt(cloudflaredServiceTokenSecret);
+        if (cloudflaredServiceTokenSecret != null && !cloudflaredServiceTokenSecret.isEmpty() && encCf == null) {
+            throw new JSONException("Failed to encrypt Cloudflare service token secret");
+        }
         o.put("cloudflaredServiceTokenSecretEnc", encCf != null ? encCf : "");
         // Keep the legacy key only as an empty migration marker. Encryption
         // failure must fail closed and never put the secret in profile JSON.

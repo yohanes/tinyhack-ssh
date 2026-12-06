@@ -72,10 +72,19 @@ public class SshKeysActivity extends AppCompatActivity implements SshKeysAdapter
         return super.onOptionsItemSelected(item);
     }
 
+    private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
+
+    @Override
+    protected void onDestroy() {
+        worker.shutdownNow();
+        super.onDestroy();
+    }
+
     private void loadKeys() {
-        Executors.newSingleThreadExecutor().execute(() -> {
+        worker.execute(() -> {
             List<SshKeyInfo> keys = SshKeyManager.listKeys(this);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 adapter.setKeys(keys);
                 emptyView.setVisibility(keys.isEmpty() ? View.VISIBLE : View.GONE);
             });
@@ -210,7 +219,7 @@ public class SshKeysActivity extends AppCompatActivity implements SshKeysAdapter
                                          String keyName, String passphrase, String comment) {
         Toast.makeText(this, "Generating " + keyType.toUpperCase(Locale.ROOT) + " key...",
                 Toast.LENGTH_SHORT).show();
-        Executors.newSingleThreadExecutor().execute(() -> {
+        worker.execute(() -> {
             boolean ok = securityKey
                     ? SshKeyManager.generateSecurityKeyPair(this, keyName, comment)
                     : SshKeyManager.generateKeyPair(this, keyType, bits, keyName,
@@ -221,7 +230,8 @@ public class SshKeysActivity extends AppCompatActivity implements SshKeysAdapter
                     if (agent.isAgentRunning()) {
                         java.io.File keyFile = new java.io.File(
                                 SshKeyManager.getSshDir(this), keyName);
-                        boolean added = agent.addKey(keyFile.getAbsolutePath(), null);
+                        boolean added = agent.addKey(keyFile.getAbsolutePath(),
+                                securityKey ? null : passphrase);
                         SafeLog.i("SshKeysActivity", "Auto-add new key to agent: " + added);
                     }
                 } catch (Exception e) {
@@ -229,6 +239,7 @@ public class SshKeysActivity extends AppCompatActivity implements SshKeysAdapter
                 }
             }
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (ok) {
                     Toast.makeText(this, securityKey
                             ? "Fingerprint-backed SSH security key created"
@@ -282,9 +293,10 @@ public class SshKeysActivity extends AppCompatActivity implements SshKeysAdapter
                         return;
                     }
 
-                    Executors.newSingleThreadExecutor().execute(() -> {
+                    worker.execute(() -> {
                         boolean ok = SshKeyManager.importKey(this, keyName, privKey, pubKey);
                         runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
                             if (ok) {
                                 Toast.makeText(this, "SSH Key imported successfully!", Toast.LENGTH_SHORT).show();
                                 loadKeys();

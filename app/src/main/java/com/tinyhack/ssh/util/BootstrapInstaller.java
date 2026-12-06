@@ -15,7 +15,9 @@ import java.nio.charset.StandardCharsets;
 public class BootstrapInstaller {
     private static final String TAG = "BootstrapInstaller";
 
-    public static void installIfNeeded(Context context) {
+    private static final String STAMP_FILE = ".bootstrap_stamp";
+
+    public static synchronized void installIfNeeded(Context context) {
         File filesDir = context.getFilesDir();
         File homeDir = new File(filesDir, "home");
         File sshDir = new File(homeDir, ".ssh");
@@ -24,6 +26,19 @@ public class BootstrapInstaller {
         File etcSshDir = new File(usrDir, "etc/ssh");
         File etcSslCertsDir = new File(usrDir, "etc/ssl/certs");
         File tmpDir = new File(usrDir, "tmp");
+
+        String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
+        String expectedStamp = com.tinyhack.ssh.BuildConfig.VERSION_CODE + ":" + nativeLibDir;
+        File stampFile = new File(filesDir, STAMP_FILE);
+        File caBundle = new File(etcSslCertsDir, "ca-certificates.crt");
+        if (stampFile.isFile() && caBundle.isFile() && new File(binDir, "bash").exists()) {
+            try {
+                String current = new String(java.nio.file.Files.readAllBytes(stampFile.toPath()), StandardCharsets.UTF_8).trim();
+                if (expectedStamp.equals(current)) {
+                    return;
+                }
+            } catch (IOException ignored) {}
+        }
 
         homeDir.mkdirs();
         sshDir.mkdirs();
@@ -88,7 +103,6 @@ public class BootstrapInstaller {
         }
 
         // Link native library executables into files/usr/bin
-        String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
         String[] binaries = {"busybox", "bash", "curl", "ssh", "ssh-keygen", "ssh-keyscan", "scp", "sftp", "rsync", "ssh-agent", "ssh-add", "mosh", "mosh-client", "cloudflared"};
         java.util.Set<String> standaloneBinaries = new java.util.HashSet<>(java.util.Arrays.asList(binaries));
         standaloneBinaries.add("sh");
@@ -188,6 +202,10 @@ public class BootstrapInstaller {
                 } catch (Exception ignored) {}
             }
         }
+
+        try (FileOutputStream fos = new FileOutputStream(stampFile)) {
+            fos.write(expectedStamp.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {}
     }
 
     private static void ensureBashIntegration(File homeDir) {

@@ -123,11 +123,12 @@ Status legend: `[ ]` open · `[x]` fixed · `[~]` partial
   vendored busybox was built with unusual vi/termios feature flags vs. defconfig.
 - **Status:** [ ] OPEN
 
-### W2. Leaked ptm fd on session close — OPEN
+### W2. Leaked ptm fd on session close — FIXED
 - While investigating W1: the app process held **two** open `/dev/ptmx` fds (pts/27,
   pts/29) with only one live session — an earlier closed session's master was never
   closed. Repeated session churn leaks fds one per session until exhaustion.
-- **Status:** [ ] OPEN
+- **Fixed:** `pty_read_loop()` now closes `ptm_fd` immediately on EOF/HUP (preserving the read-only VT buffer for post-exit inspection/copying) and detaches from the JVM before returning; `nativeClose()` wakes `poll()` via `eventfd` and joins `read_thread` outside `session_mutex`. Verified on device: 3 live sessions (3 ptmx fds) → 2 exited while still in session list → 1 ptmx fd.
+- **Status:** [x]
 
 The add-gate protects nothing: file keys are readable by any same-UID process (anything the user runs in the terminal), and SK keys are non-exportable with Keystore-enforced auth at signing. Prerequisites before making this change: fix M1 (server-side lock enforcement) and L1 (per-signature confirmation story). Termux-style auto-load of passphrase-less keys at agent start is the recommended end state.
 
