@@ -3,6 +3,8 @@ package com.tinyhack.ssh;
 import com.tinyhack.ssh.terminal.KeyCodes;
 
 import android.content.ComponentName;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
@@ -11,6 +13,7 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.net.Uri;
 import android.text.InputType;
 import android.view.MenuItem;
 import android.view.WindowInsets;
@@ -36,6 +39,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.tinyhack.ssh.model.ConnectionProfile;
+import com.tinyhack.ssh.files.ClipboardImageUploader;
 import com.tinyhack.ssh.model.ProfileManager;
 import com.tinyhack.ssh.service.TerminalService;
 import com.tinyhack.ssh.session.TerminalSession;
@@ -66,6 +70,7 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
     private android.widget.Button btnCopy;
     private android.widget.Button btnPasteSelection;
     private View btnCloseSession;
+    private boolean imagePasteInProgress;
 
     private TerminalService terminalService;
     private boolean isBound = false;
@@ -228,6 +233,9 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
                 }
                 @Override public void toggleFullscreen() {
                     runOnUiThread(() -> setFullscreen(!fullscreenMode));
+                }
+                @Override public void pasteClipboard() {
+                    runOnUiThread(MainActivity.this::pasteFromClipboard);
                 }
                 @Override public void openDrawer() {
                     runOnUiThread(() -> {
@@ -516,12 +524,85 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
 
     private void pasteFromClipboard() {
         if (terminalView == null) return;
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        ClipData clip = clipboard != null ? clipboard.getPrimaryClip() : null;
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri == null) continue;
+                String mime = null;
+                try { mime = getContentResolver().getType(uri); }
+                catch (RuntimeException ignored) { /* Clipboard metadata may still identify the image. */ }
+                if ((mime == null || !mime.startsWith("image/")) && clip.getDescription() != null) {
+                    for (int j = 0; j < clip.getDescription().getMimeTypeCount(); j++) {
+                        String candidate = clip.getDescription().getMimeType(j);
+                        if (candidate != null && candidate.startsWith("image/")) {
+                            mime = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (mime != null && mime.startsWith("image/")) {
+                    pasteClipboardImage(uri, mime);
+                    return;
+                }
+            }
+        }
         String text = terminalView.getClipboardText();
         if (text == null || text.isEmpty()) {
             Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show();
             return;
         }
         terminalView.pasteText(text);
+    }
+
+    private void pasteClipboardImage(Uri uri, String mime) {
+        TerminalSession targetSession = terminalView.getSession();
+        if (targetSession == null || !targetSession.isRunning() || terminalService == null) return;
+        String profileId = targetSession.getProfileId();
+        ConnectionProfile profile = profileId != null
+                ? ProfileManager.getInstance(this).getProfile(profileId) : null;
+        if (profile == null || profile.getType() != ConnectionProfile.Type.SSH
+                || !profile.isImagePasteUploadEnabled()) {
+            Toast.makeText(this, "Enable auto-upload clipboard images in an SSH profile", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (profile.getUpdatedAt() > targetSession.getCreatedAt()) {
+            Toast.makeText(this, "Reconnect this SSH session after editing its profile", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (imagePasteInProgress) {
+            Toast.makeText(this, "Image upload already in progress", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        imagePasteInProgress = true;
+        Toast.makeText(this, "Uploading clipboard image…", Toast.LENGTH_SHORT).show();
+        TerminalService service = terminalService;
+        Context context = getApplicationContext();
+        new Thread(() -> {
+            String path = null;
+            String error = null;
+            try {
+                path = ClipboardImageUploader.upload(context, service, profile, uri, mime);
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            String remotePath = path;
+            String failure = error;
+            runOnUiThread(() -> {
+                imagePasteInProgress = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (failure != null) {
+                    new AlertDialog.Builder(this).setTitle("Image upload failed")
+                            .setMessage(failure).setPositiveButton("OK", null).show();
+                } else if (terminalView != null && terminalView.getSession() == targetSession
+                        && targetSession.isRunning()) {
+                    terminalView.pasteText(remotePath);
+                } else {
+                    Toast.makeText(this, "Image uploaded to " + remotePath, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "clipboard-image-upload").start();
     }
 
     private void updateSelectionBar(boolean selectionActive) {
@@ -1013,6 +1094,12 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
         checkOsc52.setChecked(editing.isOsc52ClipboardEnabled());
         layout.addView(checkOsc52);
 
+        android.widget.CheckBox checkImagePaste = new android.widget.CheckBox(this);
+        checkImagePaste.setText("Auto-upload clipboard images on Paste (SSH)");
+        checkImagePaste.setTextColor(0xFFAAAAAA);
+        checkImagePaste.setChecked(editing.isImagePasteUploadEnabled());
+        layout.addView(checkImagePaste);
+
         android.widget.CheckBox checkCf = new android.widget.CheckBox(this);
         checkCf.setText("Use Cloudflare Access (cloudflared)");
         checkCf.setTextColor(0xFFAAAAAA);
@@ -1096,6 +1183,7 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
             sshArgsLabel.setVisibility(visSsh);
             editSshArgs.setVisibility(visSsh);
             checkAgentForwarding.setVisibility(visSsh);
+            checkImagePaste.setVisibility(t == 1 ? View.VISIBLE : View.GONE);
             boolean cloudflareSupported = t == 1; // SSH only; Mosh needs direct UDP after bootstrap.
             int visCfBase = cloudflareSupported ? View.VISIBLE : View.GONE;
             checkCf.setVisibility(visCfBase);
@@ -1137,6 +1225,7 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
             editing.setType(type);
             editing.setKittyGraphicsEnabled(checkKittyGraphics.isChecked());
             editing.setOsc52ClipboardEnabled(checkOsc52.isChecked());
+            editing.setImagePasteUploadEnabled(type == ConnectionProfile.Type.SSH && checkImagePaste.isChecked());
             if(type==ConnectionProfile.Type.LOCAL){
                 String sh = editShell.getText().toString().trim();
                 editing.setShell(sh.isEmpty()?null:sh);
@@ -1322,6 +1411,9 @@ public class MainActivity extends AppCompatActivity implements TerminalSession.L
         int id = item.getItemId();
         if (id == R.id.action_toggle_keyboard) {
             toggleSoftKeyboard();
+            return true;
+        } else if (id == R.id.action_paste) {
+            pasteFromClipboard();
             return true;
         } else if (id == R.id.action_new_session) {
             createNewLocalSession();

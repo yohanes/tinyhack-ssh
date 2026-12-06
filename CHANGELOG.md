@@ -1,5 +1,14 @@
 # Release notes
 
+## 1.6.0 (version code 14) — opt-in SSH image paste, 2026-12-06
+
+- Add an opt-in **Auto-upload clipboard images on Paste** setting for SSH profiles. Paste from the overflow or Quick menu uploads a copied image (up to 20 MB) into the remote user's home directory, then pastes its absolute path into the same live terminal session. Failed uploads leave terminal input untouched.
+- Reuse an existing Browse server login or start a prompt-free key login for the upload. Password users can authenticate in Browse server first. Reconnect after changing an SSH profile so the upload target matches the active session.
+- Refuse to overwrite remote files, remove incomplete uploads, and verify image uploads on a connected Android device against an SSH host by matching SHA-256 hashes.
+- Fix terminal session deadlocks, native resource leaks, Kitty bitmap cache safety, and several UTF-8/JNI edge cases.
+- Harden SSH and SFTP path handling, credential persistence, key import, file moves across filesystems, and agent authentication state. Keep the automation HTTP server out of release builds.
+- Reduce terminal redraw work and fix session switching, URL taps, shell title updates, and Ctrl plus punctuation handling.
+
 ## 1.5.0 (version code 13) — selection, shortcuts, and updated userland, 2026-12-05
 
 - Keep the terminal viewport height fixed during text selection so scrollback text and selection handles stay aligned.

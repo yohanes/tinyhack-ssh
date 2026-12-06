@@ -28,6 +28,7 @@ public final class SftpClient implements AutoCloseable {
     private static final int FXP_OPEN = 3;
     private static final int FXP_CLOSE = 4;
     private static final int FXP_READ = 5;
+    private static final int FXP_WRITE = 6;
     private static final int FXP_LSTAT = 7;
     private static final int FXP_OPENDIR = 11;
     private static final int FXP_READDIR = 12;
@@ -59,6 +60,9 @@ public final class SftpClient implements AutoCloseable {
     private static final int ATTR_EXTENDED = 0x80000000;
 
     private static final int FXF_READ = 0x1;
+    private static final int FXF_WRITE = 0x2;
+    private static final int FXF_CREAT = 0x8;
+    private static final int FXF_EXCL = 0x20;
 
     private static final int S_IFMT = 0170000;
     private static final int S_IFDIR = 0040000;
@@ -243,6 +247,31 @@ public final class SftpClient implements AutoCloseable {
             closeHandle(handle);
         }
         if (progress != null) progress.onBytes(offset, total);
+    }
+
+    /** Create a new remote file, refusing to replace an existing file. */
+    public synchronized void upload(String path, InputStream src, long maxBytes) throws IOException {
+        byte[] handle = expectHandle(request(FXP_OPEN,
+                new Buf().str(path).u32(FXF_WRITE | FXF_CREAT | FXF_EXCL).u32(ATTR_PERMISSIONS).u32(0600)));
+        long offset = 0;
+        boolean complete = false;
+        try {
+            byte[] buf = new byte[READ_CHUNK];
+            int count;
+            while ((count = src.read(buf)) != -1) {
+                if (offset + count > maxBytes) throw new IOException("Image exceeds upload limit");
+                expectOk(request(FXP_WRITE, new Buf().str(handle).u64(offset)
+                        .str(java.util.Arrays.copyOf(buf, count))));
+                offset += count;
+            }
+            if (offset == 0) throw new IOException("Clipboard image is empty");
+            complete = true;
+        } finally {
+            closeHandle(handle);
+            if (!complete) {
+                try { remove(path); } catch (IOException ignored) {}
+            }
+        }
     }
 
     /**

@@ -16,6 +16,10 @@
         android:title="New Profile"
         app:showAsAction="never" />
     <item
+        android:id="@+id/action_paste"
+        android:title="Paste"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_manage_profiles"
         android:title="Manage Profiles"
         app:showAsAction="never" />

@@ -155,6 +155,7 @@ public class TerminalView extends View implements TerminalSession.Listener {
     public interface TerminalMenuActionListener {
         boolean isFullscreen();
         void toggleFullscreen();
+        void pasteClipboard();
         void openDrawer();
         java.util.List<TerminalSession> getSessionsForMenu();
         void switchToSession(TerminalSession session);
@@ -1396,11 +1397,11 @@ public class TerminalView extends View implements TerminalSession.Listener {
                         dismiss.run();
                         startActivityFromMenu(ctx, com.tinyhack.ssh.ui.SettingsActivity.class, "Cannot open Settings");
                     }));
-            // Empty fifth cell keeps both rows on the same 5-column grid.
-            android.widget.Space spacer = new android.widget.Space(ctx);
-            LinearLayout.LayoutParams spacerLp = new LinearLayout.LayoutParams(0, 1, 1f);
-            spacerLp.setMargins(dpToPx(4), 0, dpToPx(4), 0);
-            iconRow2.addView(spacer, spacerLp);
+            iconRow2.addView(makeMenuIconButton(ctx, android.R.drawable.ic_menu_edit,
+                    "Paste clipboard", "Paste", v -> {
+                        dismiss.run();
+                        if (terminalMenuActionListener != null) terminalMenuActionListener.pasteClipboard();
+                    }));
             root.addView(iconRow2);
 
             // --- Sessions: tap to switch ---

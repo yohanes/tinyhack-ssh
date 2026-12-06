@@ -2,9 +2,8 @@
 
 A high-performance Android terminal emulator powered by the native **Ghostty** terminal core, featuring full VT100/XTerm emulation, true color rendering, an embedded GNU/BSD userland with the complete OpenSSH suite, multi-session management, connection profiles, and a Termux-like touch UX.
 
-Version 1.0.4 refreshes the terminal core and security dependencies. See
-[release notes and advisory scope](CHANGELOG.md). Re-run the Android cloudflared
-security audit with `bash scripts/audit-cloudflared.sh`.
+Version 1.6.0 adds opt-in clipboard image uploads for SSH sessions. See the
+[release notes](CHANGELOG.md) for the full history.
 
 Tinyhack SSH is an independent, unofficial Android port. It uses the open-source Ghostty VT library and is not affiliated with or endorsed by the Ghostty project.
 
@@ -47,6 +46,7 @@ Tinyhack SSH is an independent, unofficial Android port. It uses the open-source
   - Drawer-based session list: switch, rename (long-press), close.
   - Connection profiles (LOCAL / SSH / MOSH) with host, port, username, key, shell, cwd, env, and extra args (ssh or mosh, e.g. `--predict=always`); one-tap connect into a new session.
   - SSH agent forwarding, Kitty graphics, OSC 52 clipboard writes, and OSC 99 notifications are separate per-profile opt-ins and default off.
+  - SSH profiles can opt into **Auto-upload clipboard images on Paste**. The Paste action in the overflow or Quick menu uploads a copied image (up to 20 MB) to the remote home directory and pastes its absolute path after the upload succeeds. Existing file-browser logins are reused; otherwise a prompt-free key login is attempted. For password login, open **Browse server** and authenticate first. Reconnect the terminal after changing this profile setting.
   - Cloudflare Access option per SSH profile: toggle "Use Cloudflare Access", set Access hostname + optional Service Token ID/Secret and `--destination` for bastion mode. Mosh is not offered through this TCP tunnel because its data path requires direct UDP reachability.
 - **Termux-like UX & Background Running**:
   - Three-finger tap menu, scrollback, selection mode with copy bar.

@@ -343,6 +343,12 @@ public class ConnectionProfilesActivity extends AppCompatActivity implements Pro
         checkOsc52.setChecked(editing.isOsc52ClipboardEnabled());
         layout.addView(checkOsc52);
 
+        CheckBox checkImagePaste = new CheckBox(ctx);
+        checkImagePaste.setText("Auto-upload clipboard images on Paste (SSH)");
+        checkImagePaste.setTextColor(0xFFAAAAAA);
+        checkImagePaste.setChecked(editing.isImagePasteUploadEnabled());
+        layout.addView(checkImagePaste);
+
         CheckBox checkNotifications = new CheckBox(ctx);
         checkNotifications.setText("Allow terminal notifications (OSC 99; local/SSH)");
         checkNotifications.setTextColor(0xFFAAAAAA);
@@ -448,6 +454,7 @@ public class ConnectionProfilesActivity extends AppCompatActivity implements Pro
             sshArgsLabel.setVisibility(visSsh);
             editSshArgs.setVisibility(visSsh);
             checkAgentForwarding.setVisibility(visSsh);
+            checkImagePaste.setVisibility(isSsh ? View.VISIBLE : View.GONE);
             // Cloudflare Access tunnels TCP SSH. Mosh switches to direct UDP
             // after bootstrap, so exposing this for Mosh would be misleading.
             boolean cloudflareSupported = t == 1;
@@ -519,6 +526,7 @@ public class ConnectionProfilesActivity extends AppCompatActivity implements Pro
             editing.setType(type);
             editing.setKittyGraphicsEnabled(checkKittyGraphics.isChecked());
             editing.setOsc52ClipboardEnabled(checkOsc52.isChecked());
+            editing.setImagePasteUploadEnabled(type == ConnectionProfile.Type.SSH && checkImagePaste.isChecked());
             editing.setTerminalNotificationsEnabled(checkNotifications.isChecked());
             if (type == ConnectionProfile.Type.LOCAL) {
                 editing.setUmlEnvironment(spinnerUml.getSelectedItemPosition() == 0 ? null : (String) spinnerUml.getSelectedItem());

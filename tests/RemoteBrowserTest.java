@@ -3,6 +3,7 @@ import com.tinyhack.ssh.files.SftpClient;
 import com.tinyhack.ssh.ssh.SshTarget;
 
 import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -100,6 +101,24 @@ public class RemoteBrowserTest {
         check(java.util.Arrays.equals(bos.toByteArray(), big), "download is byte-identical");
         eq(last[0], (long) big.length, "final progress");
 
+        String uploaded = RemoteConnection.join(base, "uploaded.png");
+        c.upload(uploaded, new ByteArrayInputStream(big), big.length);
+        check(java.util.Arrays.equals(Files.readAllBytes(new File(root, "uploaded.png").toPath()), big),
+                "SFTP upload is byte-identical");
+        try {
+            c.upload(uploaded, new ByteArrayInputStream(big), big.length);
+            check(false, "upload must refuse overwrite");
+        } catch (SftpClient.SftpException expected) {
+            check(true, "upload refuses overwrite");
+        }
+        String tooLarge = RemoteConnection.join(base, "too-large.png");
+        try {
+            c.upload(tooLarge, new ByteArrayInputStream(big), 100_000);
+            check(false, "upload must enforce size limit");
+        } catch (java.io.IOException expected) {
+            check(!new File(root, "too-large.png").exists(), "oversized upload is removed");
+        }
+
         try {
             c.list(RemoteConnection.join(base, "missing"));
             check(false, "listing a missing folder fails");
@@ -125,8 +144,8 @@ public class RemoteBrowserTest {
         }
 
         long[] m = RemoteConnection.measure(c, base, new AtomicBoolean());
-        eq(m[0], (long) big.length + 2, "recursive size (links not followed)");
-        eq(m[1], 4L, "recursive file count (big, héllo, link, .hidden)");
+        eq(m[0], 2L * big.length + 2, "recursive size (links not followed)");
+        eq(m[1], 5L, "recursive file count (big, upload, héllo, link, .hidden)");
 
         // A transfer reusing the master: BatchMode proves no new login happens.
         SshTarget shared = rc.sharedTarget();
@@ -151,7 +170,7 @@ public class RemoteBrowserTest {
         eq(errors, List.of(), "recursive delete errors");
         check(!root.exists(), "tree deleted");
         check(new File(keep, "precious.txt").exists(), "link target survives delete");
-        eq(deleted, 8, "deleted entry count");
+        eq(deleted, 9, "deleted entry count");
 
         rc.closeSftp();
         check(rc.isMasterAlive(), "master persists after the channel closes");
